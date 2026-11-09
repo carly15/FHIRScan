@@ -1,36 +1,13 @@
-# Python
+# Alles ignorieren, nur Code und Dokumentation sind erlaubt.
+# Analysen, Scan-Ergebnisse, Berichte und Notebooks liegen in local/ und gehören nie ins Repository.
+*
+!.gitignore
+!README.md
+!METRICS.md
+!LICENSE
+!scripts/
+!scripts/**/
+!scripts/**/*.py
 __pycache__/
 *.pyc
-*.pyo
-.venv/
-venv/
-
-# Profiler output (timestamped runs)
-output/
-results/
-data_dictionary/
-
-# Raw output files received from DIZ sites
-diz_profiles/
-
-# Non-code assets
-*.zip
-*.scpt
-
-# macOS
 .DS_Store
-
-# Word documents (use readme file instead)
-*.docx
-
-# IDE (PyCharm)
-.idea/
-
-# Jupyter notebooks
-.ipynb_checkpoints/
-
-# Claude Code local config
-.claude/
-
-# Analysis (reports, notebooks, catalogue) stays local
-heterogeneity_analysis/
