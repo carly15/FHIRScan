@@ -84,7 +84,7 @@ If any of the above matters for your analysis, export the data first and use `pr
 
 ```bash
 git clone https://github.com/carly15/FHIRScan.git
-cd FHIRScan/scripts
+cd FHIRScan/scripts/v1   # scripts/v2 has the same two profilers plus per-group output
 pip install requests   # only needed for profiler_server.py
 ```
 
@@ -227,8 +227,9 @@ FHIRScan/
 ├── LICENSE
 ├── METRICS.md                     # Output metrics reference
 └── scripts/
-    ├── profiler_file.py           # File-based profiler (JSON / NDJSON)
-    ├── profiler_server.py         # Server-based profiler (FHIR REST API)
+    ├── v1/                        # Profilers, one output per resource type
+    │   ├── profiler_file.py       # File-based profiler (JSON / NDJSON)
+    │   └── profiler_server.py     # Server-based profiler (FHIR REST API)
     └── v2/                        # Same profilers, additionally per group (e.g. Observation by category)
         ├── profiler_file.py
         ├── profiler_server.py

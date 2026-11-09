@@ -1,6 +1,6 @@
 # Output Metrics Reference
 
-This document explains every metric produced by the profiler scripts (`profiler_server.py`, `profiler_file.py`). Use it as a companion when reading the CSV output files or the DIZ comparison notebook.
+This document explains every metric produced by the profiler scripts (`scripts/v1/profiler_server.py`, `scripts/v1/profiler_file.py`). Use it as a companion when reading the CSV output files or the DIZ comparison notebook.
 
 ---
 
