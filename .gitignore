@@ -8,6 +8,7 @@ venv/
 # Profiler output (timestamped runs)
 output/
 results/
+data_dictionary/
 
 # Raw output files received from DIZ sites
 diz_profiles/
@@ -31,8 +32,5 @@ diz_profiles/
 # Claude Code local config
 .claude/
 
-# Local only: BHC branding for the report and the older comparison notebooks
-heterogeneity_analysis/assets/
-heterogeneity_analysis/diz_comparison.ipynb
-heterogeneity_analysis/diz_comparison_overview.ipynb
-heterogeneity_analysis/data_catalog.ipynb
+# Analysis (reports, notebooks, catalogue) stays local
+heterogeneity_analysis/
