@@ -128,8 +128,10 @@ _BERLIN_TZ = ZoneInfo('Europe/Berlin')
 # Format 4 (v2): additional per-group outputs; top values and distinct counts per type are merged from the
 #                groups (exact until a field switches to HyperLogLog). The DIZ report reads every format.
 # Format 5 (v2.1): + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
-FHIRSCAN_VERSION = "2.1"
-OUTPUT_FORMAT = 5
+# Format 6 (v2.2): no top values for fields that directly identify a patient (see PATIENT_ID_PATH);
+#                 their top_values column holds a note instead. Counts and distinct counts are unchanged.
+FHIRSCAN_VERSION = "2.2"
+OUTPUT_FORMAT = 6
 
 
 # =============================================================================
@@ -1087,6 +1089,14 @@ class HyperLogLog:
 # FIELD STATISTICS
 # =============================================================================
 
+# Fields that directly identify a patient: Patient.id, Patient.identifier[].value and the patient link of any
+# resource (subject / patient reference or identifier). No top values are collected for them, only a note is
+# written. Everything else (resource ids, other references, other identifiers) is profiled as usual.
+PATIENT_ID_PATH = re.compile(
+    r'^(Patient\.id|Patient\.identifier\[\]\.value|[A-Za-z]+\.(subject|patient)\.(reference|identifier\.value))$')
+TOP_VALUES_SUPPRESSED = "[nicht erfasst: direkter Patientenbezug]"
+
+
 @dataclass
 class FieldStatistics:
     """Statistics for a single field path."""
@@ -1103,6 +1113,7 @@ class FieldStatistics:
     top_n: int = 20
     max_value_length: int = 200
     fhir_types: Counter = field(default_factory=Counter)  # detected FHIR complex type(s) when field is an object
+    suppress_top: bool = False      # direct patient identifier: values are counted but never listed
     _hll_sample: Optional[list] = field(default=None, init=False, repr=False)  # top-N snapshot saved at HLL switch
 
     # Numeric statistics accumulated via Welford's online algorithm (no list of values stored)
@@ -1135,7 +1146,8 @@ class FieldStatistics:
         if self.hll is not None:
             self.hll.add(str_value)
         else:
-            self.value_counter[str_value] += 1  # only while cardinality is below threshold
+            if not self.suppress_top:
+                self.value_counter[str_value] += 1  # only while cardinality is below threshold
             assert self.exact_values is not None  # exact_values is cleared only when hll is set
             self.exact_values.add(str_value)
             # Once distinct values exceed the threshold, switch to approximate counting
@@ -1168,6 +1180,8 @@ class FieldStatistics:
 
     @property
     def top_values(self) -> List[tuple]:
+        if self.suppress_top:
+            return []
         if self.hll is not None:
             return self._hll_sample or []
         return self.value_counter.most_common(self.top_n)
@@ -1218,7 +1232,8 @@ class ResourceTypeStatistics:
                 hll_precision=self.hll_precision,
                 hll_threshold=self.hll_threshold,
                 top_n=self.top_n,
-                max_value_length=self.max_value_length
+                max_value_length=self.max_value_length,
+                suppress_top=bool(PATIENT_ID_PATH.match(path))
             )
         return self.field_stats[path]
 
@@ -2136,7 +2151,7 @@ def export_resource_type_csv(
                     'numeric_max': field_stats.numeric_max if field_stats.numeric_max is not None else '',
                     'numeric_mean': field_stats.numeric_mean if field_stats.numeric_mean is not None else '',
                     'numeric_stdev': field_stats.numeric_stdev if field_stats.numeric_stdev is not None else '',
-                    'top_values': format_top_values(field_stats.top_values)
+                    'top_values': TOP_VALUES_SUPPRESSED if field_stats.suppress_top else format_top_values(field_stats.top_values)
                 })
 
     return output_file

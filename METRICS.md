@@ -142,6 +142,21 @@ Three small tables that are filled during the normal scan (no extra pass over th
 
 ---
 
+## v2.2: no top values for direct patient identifiers (output format 6)
+
+For fields that directly identify a patient, no top values are collected. The `top_values` column holds the note
+`[nicht erfasst: direkter Patientenbezug]` instead. Counts, `unique_count` and all other columns are unchanged.
+
+Affected field paths (the same in `{ResourceType}_fields.csv` and the per-group files):
+`Patient.id`, `Patient.identifier[].value`, and for every resource type
+`<ResourceType>.subject.reference`, `<ResourceType>.subject.identifier.value`,
+`<ResourceType>.patient.reference`, `<ResourceType>.patient.identifier.value`.
+
+Not affected: resource ids of other types, other references (e.g. to Encounter or Medication), other identifiers
+(e.g. `Observation.identifier[].value`) and all other fields. Their top values are listed as before.
+
+---
+
 ## Key distinctions
 
 **`presence_rate` vs. `coverage_rate`**
