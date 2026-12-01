@@ -58,6 +58,9 @@ If any of the above matters for your analysis, export the data first and use `pr
 
 - **Path-based profiling** — traverses nested FHIR structures and generates full field paths (e.g. `Observation.code.coding[].system`)
 - **Per-resource-type statistics** — each resource type gets its own output file
+- **Per-group profiling (v2)** — Observation, Procedure, Encounter and others are additionally profiled per group (e.g. by `category` or `class`); the groups are discovered during the scan
+- **Structure overviews (v2.1)** — profile coverage per patient and encounter, encounter structure (class, type, `partOf`), and structure patterns of the medication resources
+- **No top values for direct patient identifiers (v2.2)** — `Patient.id` and the patient link of every resource are counted but their values are never listed
 - **FHIR R4B type detection** — two-layer strategy: structural dict fingerprinting + normative field-name lookup
 - **Numeric statistics** — min, max, mean, and standard deviation for every integer and float field (Welford's online algorithm — no values stored)
 - **HyperLogLog cardinality estimation** — memory-efficient unique-value counting; switches automatically at a configurable threshold
@@ -178,10 +181,17 @@ Each run writes to its own subfolder under `<output_dir>/` (named by timestamp o
 | `05_reference_integrity.txt` | Orphan reference analysis — dangling references by source and target type |
 | `06_temporal_analysis.txt` | Date ranges per resource type and patient record span statistics |
 | `07_structural_analysis.txt` | Nesting depth and array size statistics per resource type |
+| `08_profile_coverage.csv` | v2.1: `meta.profile` per resource type with resources, patients and encounters (absolute and share) |
+| `09_encounter_structure.csv` | v2.1: Encounter patterns by `class`, `type` (e.g. KDS contact level), `partOf` and `serviceType` |
+| `10_medication_patterns.csv` | v2.1: structure variants of the medication resources (`medication[x]`, code systems, links, ingredients) |
 | `<ResourceType>_fields.csv` | Field-level statistics per resource type |
+| `<ResourceType>_by_<field>_fields.csv` | v2: the same per group, e.g. `Observation_by_category_fields.csv` |
+| `03_cardinality_by_group.csv`, `04_data_quality_by_group.csv` | v2: `03` and `04` per group |
 | `99_errors.txt` | Parse or fetch errors, written as they occur (only created if errors occurred) |
 
 For a detailed explanation of every column in each output file, see [METRICS.md](METRICS.md).
+
+**Privacy note (v2.2):** For fields that directly identify a patient (`Patient.id`, `Patient.identifier[].value`, and `subject`/`patient` references and identifiers of any resource), no values are listed under `top_values`; the column holds a note instead. All other fields are listed as usual.
 
 ---
 

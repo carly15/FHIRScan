@@ -6,8 +6,10 @@ FHIRScan v2 — FHIR Server Profiler
 ===================================
 
 v2: Every resource type is additionally profiled per group, e.g. Observation per category and Encounter
-per class (see groups.py). All per-type outputs of v1 are still written (the type level is the merge of
+per class (see GROUPING below). All per-type outputs of v1 are still written (the type level is the merge of
 its groups), plus *_by_<field>_fields.csv, 03_cardinality_by_group.csv and 04_data_quality_by_group.csv.
+v2.1: + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
+v2.2: no top values for fields that directly identify a patient (note in the top_values column).
 
 Connects to a FHIR R4 server (tested on Blaze) and builds a comprehensive
 statistical profile of all patient resources.

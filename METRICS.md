@@ -1,6 +1,6 @@
 # Output Metrics Reference
 
-This document explains every metric produced by the profiler scripts (`scripts/v1/profiler_server.py`, `scripts/v1/profiler_file.py`). Use it as a companion when reading the CSV output files or the DIZ comparison notebook.
+This document explains every metric produced by the profiler scripts (`scripts/v1/` and `scripts/v2/`, each with `profiler_server.py` and `profiler_file.py`; the sections at the end describe what v2 adds). Use it as a companion when reading the CSV output files or the DIZ comparison notebook.
 
 ---
 
@@ -104,7 +104,7 @@ Checks whether resources are properly linked to patients and encounters.
 ## v2: outputs per group (`scripts/v2/`, output format 4)
 
 Observation, Procedure and others are used for very different things, so v2 profiles each resource type
-additionally per group. The group comes from one fixed field per resource type (`groups.py`): `category`
+additionally per group. The group comes from one fixed field per resource type (`GROUPING` section of the profilers): `category`
 for Observation, Procedure, Condition, DiagnosticReport, CarePlan, Consent, MedicationRequest,
 MedicationAdministration and ServiceRequest, `class` for Encounter, `code` for List. All other types are
 not split. The group values are found during the scan, nothing has to be configured per site.
@@ -125,7 +125,7 @@ not split. The group values are found during the scan, nothing has to be configu
 
 ---
 
-## v2.1: structure overviews (`scripts/v2/structure.py`, output format 5)
+## v2.1: structure overviews (`STRUCTURE OVERVIEWS` section of the profilers, output format 5)
 
 Three small tables that are filled during the normal scan (no extra pass over the data).
 
