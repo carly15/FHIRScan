@@ -69,6 +69,8 @@ To jump to a section, search (Ctrl/Cmd+F) for the heading text shown below.
 Named classes and functions are also listed in your IDE's Outline/Structure panel.
 
     profiler_server.py
+    ├── GROUPING (v2) ──────── group_keys · assign_group · merge_type_stats
+    ├── STRUCTURE OVERVIEWS ── StructureStats (profile coverage, encounter structure, medication patterns)
     ├── CONFIGURATION ──────── ProfilerConfig
     ├── UTILITIES ──────────── get_python_type · _check_output_writable
     │                          _get_peak_ram_mb · ErrorLog
@@ -109,8 +111,6 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Generator, List, Optional, Set, Tuple
 from datetime import datetime, timedelta
 
-from groups import (SPLIT_FIELDS, MAX_GROUPS, GROUP_SEP, group_keys, assign_group, merge_type_stats)
-from structure import StructureStats
 import array
 import statistics
 from zoneinfo import ZoneInfo
@@ -130,6 +130,335 @@ _BERLIN_TZ = ZoneInfo('Europe/Berlin')
 # Format 5 (v2.1): + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
 FHIRSCAN_VERSION = "2.1"
 OUTPUT_FORMAT = 5
+
+
+# =============================================================================
+# GROUPING (v2)
+# =============================================================================
+# FHIRScan v2 — grouping of resources (e.g. Observation by category).
+#
+# Observation, Procedure etc. are used for very different things. Comparing the whole resource type
+# hides that, so v2 profiles every resource type once per group. The group is read from ONE fixed field
+# per resource type (SPLIT_FIELDS), the same for every site, so the results stay comparable. The group
+# VALUES are discovered during the scan: a new site with new categories simply produces new groups.
+#
+# Rules
+# -----
+# - Group key = the codes of the category (all codings of one CodeableConcept, sorted, joined with " + "),
+#   e.g. "http://loinc.org|26436-6 + http://terminology.hl7.org/CodeSystem/observation-category|laboratory".
+# - No value in the split field -> group NO_GROUP.
+# - At most MAX_GROUPS groups per resource type; further ones are collected in OTHER_GROUP.
+# - A resource with several groups is counted in the first one (sorted). Its other groups are only tallied
+#   (multi_group). This keeps the type totals exact: the type-level statistics are the merge of its groups.
+
+# resource type -> field (directly in the resource) whose codes define the group
+SPLIT_FIELDS: Dict[str, str] = {
+    'Observation': 'category', 'Procedure': 'category', 'Condition': 'category',
+    'DiagnosticReport': 'category', 'CarePlan': 'category', 'Consent': 'category',
+    'MedicationRequest': 'category', 'MedicationAdministration': 'category', 'ServiceRequest': 'category',
+    'Encounter': 'class',
+    'List': 'code',
+}
+MAX_GROUPS = 20
+NO_GROUP = '(ohne)'
+OTHER_GROUP = '(andere)'
+GROUP_SEP = '\x1f'   # joins resource type and group in the relational counters (never appears in codes)
+
+
+def _coding_key(coding: Any) -> Optional[str]:
+    if not isinstance(coding, dict) or not coding.get('code'):
+        return None
+    # Full system URL: short forms are ambiguous (some systems end in a file name). The report shortens them.
+    system = coding.get('system')
+    return f"{system}|{coding['code']}" if system else str(coding['code'])
+
+
+def _concept_key(value: Any) -> Optional[str]:
+    """Key of one CodeableConcept (coding list) or one Coding (Encounter.class)."""
+    if not isinstance(value, dict):
+        return None
+    codings = value.get('coding') if isinstance(value.get('coding'), list) else [value]
+    keys = sorted({k for k in map(_coding_key, codings) if k})
+    if keys:
+        return ' + '.join(keys)
+    return f"Text: {str(value['text'])[:60]}" if value.get('text') else None
+
+
+def group_keys(resource: Dict[str, Any], split_field: str) -> List[str]:
+    """Sorted group keys of a resource (one per category entry); [NO_GROUP] if it has none."""
+    value = resource.get(split_field)
+    items = value if isinstance(value, list) else [value]
+    keys = sorted({k for k in map(_concept_key, items) if k})
+    return keys or [NO_GROUP]
+
+
+def assign_group(known: Dict[str, int], key: str, max_groups: int = MAX_GROUPS) -> str:
+    """Group a resource is counted in. `known` holds the groups of this resource type seen so far."""
+    if key == NO_GROUP or key in known:
+        return key
+    if sum(1 for g in known if g not in (NO_GROUP, OTHER_GROUP)) < max_groups:
+        return key
+    return OTHER_GROUP
+
+
+def merge_field_stats(dst, src) -> None:
+    """Add the statistics of `src` to `dst` (both FieldStatistics). Counts, numeric statistics and types are
+    exact; top values and distinct counts are exact until a field switches to HyperLogLog, then approximate."""
+    dst.resource_count += src.resource_count
+    dst.value_count += src.value_count
+    dst.types_seen.update(src.types_seen)
+    dst.fhir_types.update(src.fhir_types)
+
+    if src.numeric_count:                       # parallel Welford (Chan et al.)
+        n1, n2 = dst.numeric_count, src.numeric_count
+        n = n1 + n2
+        delta = src._numeric_mean - dst._numeric_mean
+        dst._numeric_M2 += src._numeric_M2 + delta * delta * n1 * n2 / n
+        dst._numeric_mean += delta * n2 / n
+        dst.numeric_count = n
+        dst.numeric_min = src.numeric_min if dst.numeric_min is None else min(dst.numeric_min, src.numeric_min)
+        dst.numeric_max = src.numeric_max if dst.numeric_max is None else max(dst.numeric_max, src.numeric_max)
+
+    if dst.hll is None and src.hll is None:
+        dst.value_counter.update(src.value_counter)
+        dst.exact_values |= src.exact_values
+        if len(dst.exact_values) > dst.hll_threshold:
+            dst._switch_to_hll()
+        return
+    if dst.hll is None:                         # dst exact, src approximate
+        dst._switch_to_hll()
+    if src.hll is not None:
+        dst.hll.merge(src.hll)
+        extra = Counter(dict(src._hll_sample or []))
+    else:
+        for value in src.exact_values:
+            dst.hll.add(value)
+        extra = src.value_counter
+    dst._hll_sample = (Counter(dict(dst._hll_sample or [])) + extra).most_common(dst.top_n)
+
+
+def merge_type_stats(dst, src) -> None:
+    """Add the statistics of `src` to `dst` (both ResourceTypeStatistics)."""
+    dst.total_resources += src.total_resources
+    for path, fs in src.field_stats.items():
+        merge_field_stats(dst.get_or_create_field(path), fs)
+
+
+# =============================================================================
+# STRUCTURE OVERVIEWS (v2.1)
+# =============================================================================
+# FHIRScan v2 — structure overviews (output format 5).
+#
+# Three cheap counters that are filled while the resources are processed (no second pass):
+#
+# 1. Profile coverage      08_profile_coverage.csv     meta.profile -> resources, patients, encounters
+# 2. Encounter structure   09_encounter_structure.csv  class + type (e.g. KDS Kontaktebene) + partOf/serviceType present
+# 3. Medication patterns   10_medication_patterns.csv  structure variants of the medication resources
+#
+# Memory: per patient and per encounter only one small integer (bit mask of the profiles seen) is kept until the
+# patient is flushed (server) or the run ends (files). The number of distinct profiles and patterns is capped.
+
+NONE = '(ohne)'
+OTHER = '(andere)'
+MAX_PROFILES = 512          # distinct (resource type, profile) pairs; further ones are counted in OTHER
+MAX_PATTERNS = 5000         # distinct medication patterns
+
+MEDICATION_TYPES = {'MedicationRequest', 'MedicationAdministration', 'MedicationStatement',
+                    'MedicationDispense', 'Medication'}
+# Fields that link a medication resource to another one (the edges of the structure diagram)
+LINK_FIELDS = ('basedOn', 'partOf', 'request', 'authorizingPrescription', 'derivedFrom', 'supportingInformation')
+DOSAGE_FIELDS = ('dosage', 'dosageInstruction')
+ENCOUNTER_FIELDS = ('encounter', 'context')
+
+
+def _ref_type(reference: Any) -> str:
+    """Resource type a reference points to: 'Medication' for 'Medication/1' or a full URL, 'contained' for '#id'."""
+    if not isinstance(reference, str) or not reference:
+        return '?'
+    if reference.startswith('#'):
+        return 'contained'
+    if reference.startswith('urn:'):
+        return 'urn'
+    parts = reference.split('?')[0].rstrip('/').split('/')
+    return parts[-2] if len(parts) >= 2 else '?'
+
+
+def _as_list(value: Any) -> List[Any]:
+    return value if isinstance(value, list) else [] if value is None else [value]
+
+
+def _systems(concept: Any) -> str:
+    """Code systems of one CodeableConcept: 'sysA + sysB', or text-only / none."""
+    if not isinstance(concept, dict):
+        return NONE
+    systems = sorted({str(c.get('system') or NONE) for c in _as_list(concept.get('coding')) if isinstance(c, dict)})
+    if systems:
+        return ' + '.join(systems)
+    return 'nur Text' if concept.get('text') else NONE
+
+
+def _yes(resource: Dict[str, Any], fields: Tuple[str, ...]) -> str:
+    return 'ja' if any(resource.get(f) for f in fields) else 'nein'
+
+
+def medication_pattern(resource: Dict[str, Any]) -> Tuple[str, ...]:
+    """(medication[x], code systems, links, ingredients, dosage, encounter) of a medication resource."""
+    if resource.get('resourceType') == 'Medication':
+        medication, systems = '(selbst)', _systems(resource.get('code'))
+        ingredients = []
+        for ing in _as_list(resource.get('ingredient')):
+            if not isinstance(ing, dict):
+                continue
+            if 'itemCodeableConcept' in ing:
+                ingredients.append(f"CodeableConcept[{_systems(ing['itemCodeableConcept'])}]")
+            elif 'itemReference' in ing:
+                ingredients.append(f"Reference→{_ref_type((ing['itemReference'] or {}).get('reference'))}")
+            else:
+                ingredients.append(NONE)
+        return (medication, systems, '-', ' + '.join(sorted(set(ingredients))) or '-', '-', '-')
+
+    if 'medicationReference' in resource:
+        ref = resource['medicationReference']
+        medication = f"Reference→{_ref_type(ref.get('reference') if isinstance(ref, dict) else None)}"
+        systems = '-'
+    elif 'medicationCodeableConcept' in resource:
+        medication, systems = 'CodeableConcept', _systems(resource['medicationCodeableConcept'])
+    else:
+        medication, systems = NONE, '-'
+
+    links = set()
+    for name in LINK_FIELDS:
+        for item in _as_list(resource.get(name)):
+            if isinstance(item, dict):
+                links.add(f"{name}→{_ref_type(item.get('reference'))}")
+    return (medication, systems, ' + '.join(sorted(links)) or '-', '-',
+            _yes(resource, DOSAGE_FIELDS), _yes(resource, ENCOUNTER_FIELDS))
+
+
+def encounter_pattern(resource: Dict[str, Any]) -> Tuple[str, str, str, str]:
+    """(class, type, partOf present, serviceType present) of an Encounter."""
+    types = sorted({k for k in map(_concept_key, _as_list(resource.get('type'))) if k})
+    return (_concept_key(resource.get('class')) or NONE, ' + '.join(types) or NONE,
+            'ja' if resource.get('partOf') else 'nein', 'ja' if resource.get('serviceType') else 'nein')
+
+
+class StructureStats:
+    def __init__(self, track_links: bool = True):
+        self.track_links = track_links          # patient/encounter links are only known with the relational analysis
+        self._profile_ids: Dict[Tuple[str, str], int] = {}     # (resource type, profile) -> bit position
+        self._profile_names: List[Tuple[str, str]] = [(OTHER, OTHER)]   # bit 0: overflow
+        self.profile_resources: Counter = Counter()
+        self.profile_patients: Counter = Counter()
+        self.profile_encounters: Counter = Counter()
+        self.type_resources: Counter = Counter()
+        self._patient_mask: Dict[str, int] = {}
+        self._encounter_mask: Dict[str, int] = {}
+        self.encounters: Counter = Counter()
+        self.medication: Counter = Counter()
+
+    def _profile_bit(self, resource_type: str, profile: str) -> int:
+        key = (resource_type, profile)
+        bit = self._profile_ids.get(key)
+        if bit is None:
+            if len(self._profile_names) >= MAX_PROFILES:
+                return 0                        # bit 0 collects all profiles beyond the cap
+            bit = self._profile_ids[key] = len(self._profile_names)
+            self._profile_names.append(key)
+        return bit
+
+    def observe(self, resource: Dict[str, Any], resource_type: str, resource_id: Optional[str],
+                patient_ref: Optional[str], encounter_ref: Optional[str]) -> None:
+        self.type_resources[resource_type] += 1
+
+        profiles = [p for p in _as_list((resource.get('meta') or {}).get('profile')) if isinstance(p, str)] or [NONE]
+        mask = 0
+        for profile in profiles:
+            bit = self._profile_bit(resource_type, profile)
+            self.profile_resources[bit] += 1
+            mask |= 1 << bit
+        if self.track_links:
+            patient_ref = resource_id if resource_type == 'Patient' else patient_ref
+            encounter_ref = resource_id if resource_type == 'Encounter' else encounter_ref
+            if patient_ref:
+                self._patient_mask[patient_ref] = self._patient_mask.get(patient_ref, 0) | mask
+            if encounter_ref:
+                self._encounter_mask[encounter_ref] = self._encounter_mask.get(encounter_ref, 0) | mask
+
+        if resource_type == 'Encounter':
+            self.encounters[encounter_pattern(resource)] += 1
+        elif resource_type in MEDICATION_TYPES:
+            pattern = (resource_type,) + medication_pattern(resource)
+            if pattern not in self.medication and len(self.medication) >= MAX_PATTERNS:
+                pattern = (resource_type,) + (OTHER,) * 5
+            self.medication[pattern] += 1
+
+    def _count_bits(self, mask: int, counter: Counter) -> None:
+        while mask:
+            low = mask & -mask
+            counter[low.bit_length() - 1] += 1
+            mask ^= low
+
+    def flush_patient(self, patient_id: str, encounter_ids) -> None:
+        """A patient is complete: count its profiles and those of its encounters, then drop the masks."""
+        mask = self._patient_mask.pop(patient_id, 0)
+        self._count_bits(mask, self.profile_patients)
+        for enc_id in encounter_ids:
+            self._count_bits(self._encounter_mask.pop(enc_id, 0), self.profile_encounters)
+
+    def finalize(self) -> None:
+        """Count everything not flushed yet (file mode, encounters outside any patient's list)."""
+        for mask in self._patient_mask.values():
+            self._count_bits(mask, self.profile_patients)
+        for mask in self._encounter_mask.values():
+            self._count_bits(mask, self.profile_encounters)
+        self._patient_mask.clear()
+        self._encounter_mask.clear()
+
+    # ── export ────────────────────────────────────────────────────────────────
+    @staticmethod
+    def _share(part: int, total: int) -> float:
+        return round(part / total, 4) if total else 0.0
+
+    def export(self, output_dir: Path, total_patients: int, total_encounters: int) -> Dict[str, Path]:
+        output_dir = Path(output_dir)
+        files = {}
+
+        if self.track_links:
+            path = output_dir / '08_profile_coverage.csv'
+            with open(path, 'w', newline='', encoding='utf-8') as f:
+                w = csv.writer(f)
+                w.writerow(['resource_type', 'profile', 'resources', 'resource_share_of_type',
+                            'patients', 'patient_share', 'encounters', 'encounter_share'])
+                for bit, (rt, profile) in sorted(enumerate(self._profile_names)):
+                    n = self.profile_resources[bit]
+                    if not n:
+                        continue
+                    w.writerow([rt, profile, n, self._share(n, self.type_resources[rt]),
+                                self.profile_patients[bit], self._share(self.profile_patients[bit], total_patients),
+                                self.profile_encounters[bit], self._share(self.profile_encounters[bit], total_encounters)])
+            files['_profile_coverage'] = path
+
+        path = output_dir / '09_encounter_structure.csv'
+        total = sum(self.encounters.values())
+        with open(path, 'w', newline='', encoding='utf-8') as f:
+            w = csv.writer(f)
+            w.writerow(['class', 'type', 'has_part_of', 'has_service_type', 'encounters', 'share'])
+            for pattern, n in self.encounters.most_common():
+                w.writerow([*pattern, n, self._share(n, total)])
+        files['_encounter_structure'] = path
+
+        path = output_dir / '10_medication_patterns.csv'
+        totals = Counter()
+        for pattern, n in self.medication.items():
+            totals[pattern[0]] += n
+        with open(path, 'w', newline='', encoding='utf-8') as f:
+            w = csv.writer(f)
+            w.writerow(['resource_type', 'medication_x', 'code_systems', 'links', 'ingredients', 'has_dosage',
+                        'has_encounter', 'resources', 'share_of_type'])
+            for pattern, n in sorted(self.medication.items(), key=lambda kv: (kv[0][0], -kv[1])):
+                w.writerow([*pattern, n, self._share(n, totals[pattern[0]])])
+        files['_medication_patterns'] = path
+        return files
 
 
 # =============================================================================

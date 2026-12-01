@@ -231,10 +231,8 @@ FHIRScan/
     │   ├── profiler_file.py       # File-based profiler (JSON / NDJSON)
     │   └── profiler_server.py     # Server-based profiler (FHIR REST API)
     └── v2/                        # Same profilers, additionally per group (e.g. Observation by category) and structure overviews
-        ├── profiler_file.py
-        ├── profiler_server.py
-        ├── groups.py              # Which field defines the groups, per resource type
-        └── structure.py           # Profile coverage, encounter structure, medication patterns
+        ├── profiler_file.py       # Each profiler is a single, self-contained file
+        └── profiler_server.py
 ```
 
 ---
