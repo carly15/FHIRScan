@@ -88,6 +88,7 @@ from typing import Any, Dict, Generator, List, Optional, Set, Tuple
 from datetime import datetime, timedelta
 
 from groups import (SPLIT_FIELDS, MAX_GROUPS, GROUP_SEP, group_keys, assign_group, merge_type_stats)
+from structure import StructureStats
 import array
 import statistics
 import os
@@ -102,8 +103,9 @@ _BERLIN_TZ = ZoneInfo('Europe/Berlin')
 # Format 3: value_count no longer counts lists themselves (only items).
 # Format 4 (v2): additional per-group outputs; top values and distinct counts per type are merged from the
 #                groups (exact until a field switches to HyperLogLog). The DIZ report reads every format.
-FHIRSCAN_VERSION = "2.0"
-OUTPUT_FORMAT = 4
+# Format 5 (v2.1): + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
+FHIRSCAN_VERSION = "2.1"
+OUTPUT_FORMAT = 5
 
 
 # =============================================================================
@@ -1350,6 +1352,7 @@ class Aggregator:
         self.relational = RelationalAnalyzer()
         # known_ids (inside relational) is reused for dedup — no separate seen_resource_ids needed
         self.dedup_counts: Counter = Counter()  # per-type count of skipped duplicates
+        self.structure = StructureStats(track_links=config.analyze_relations)
 
     def _new_stats(self, resource_type: str) -> ResourceTypeStatistics:
         return ResourceTypeStatistics(
@@ -1485,6 +1488,8 @@ class Aggregator:
 
             if resource_type == 'Encounter' and local_patient_ref and resource_id:
                 self.relational.encounter_to_patient[resource_id] = local_patient_ref
+
+        self.structure.observe(resource, resource_type, resource_id, local_patient_ref, local_encounter_ref)
 
     def process_resources(self, resources: List[Dict[str, Any]]) -> None:
         for resource in resources:
@@ -1869,7 +1874,8 @@ def export_all_results(
         dedup_counts: Counter,
         output_dir: Path,
         verbose: bool = True,
-        group_results: Optional[Dict[str, Dict[str, ResourceTypeStatistics]]] = None
+        group_results: Optional[Dict[str, Dict[str, ResourceTypeStatistics]]] = None,
+        structure: Optional[StructureStats] = None
 ) -> Dict[str, Path]:
     """Export all analysis results."""
     output_dir = Path(output_dir)
@@ -1940,6 +1946,15 @@ def export_all_results(
     )
     if verbose:
         print(f"  Structural depth: {len(structural['depth_by_type'])} resource types")
+
+    # Structure overviews (profile coverage, encounter structure, medication patterns)
+    if structure is not None:
+        structure.finalize()
+        output_files.update(structure.export(output_dir, unique_patients,
+                                             len(relational.known_ids.get('Encounter', set()))))
+        if verbose:
+            print(f"  Structure: {len(structure.encounters)} encounter patterns, "
+                  f"{len(structure.medication)} medication patterns")
 
     return output_files
 
@@ -2136,7 +2151,7 @@ def run_profiler(config: ProfilerConfig) -> dict:
 
     group_results = aggregator.get_group_results()
     output_files = export_all_results(results, relational, dedup_counts, timestamped_output_dir, verbose,
-                                      group_results=group_results)
+                                      group_results=group_results, structure=aggregator.structure)
 
     # Write errors
     all_errors = aggregator.errors + extraction_errors + scan_result.scan_errors

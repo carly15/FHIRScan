@@ -110,6 +110,7 @@ from typing import Any, Dict, Generator, List, Optional, Set, Tuple
 from datetime import datetime, timedelta
 
 from groups import (SPLIT_FIELDS, MAX_GROUPS, GROUP_SEP, group_keys, assign_group, merge_type_stats)
+from structure import StructureStats
 import array
 import statistics
 from zoneinfo import ZoneInfo
@@ -126,8 +127,9 @@ _BERLIN_TZ = ZoneInfo('Europe/Berlin')
 # Format 3: value_count no longer counts lists themselves (only items).
 # Format 4 (v2): additional per-group outputs; top values and distinct counts per type are merged from the
 #                groups (exact until a field switches to HyperLogLog). The DIZ report reads every format.
-FHIRSCAN_VERSION = "2.0"
-OUTPUT_FORMAT = 4
+# Format 5 (v2.1): + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
+FHIRSCAN_VERSION = "2.1"
+OUTPUT_FORMAT = 5
 
 
 # =============================================================================
@@ -1532,6 +1534,7 @@ class Aggregator:
         self.relational = RelationalAnalyzer(tracked_types=config.dedup_types | config.integrity_types)
         # known_ids (inside relational) is reused for dedup — no separate seen_resource_ids needed
         self.dedup_counts: Counter = Counter()  # per-type count of skipped duplicates
+        self.structure = StructureStats(track_links=config.analyze_relations)
 
     def _new_stats(self, resource_type: str) -> ResourceTypeStatistics:
         return ResourceTypeStatistics(
@@ -1670,6 +1673,8 @@ class Aggregator:
             if resource_type == 'Encounter' and local_patient_ref and resource_id:
                 self.relational.patient_to_encounters[local_patient_ref].add(resource_id)
 
+        self.structure.observe(resource, resource_type, resource_id, local_patient_ref, local_encounter_ref)
+
     def flush_patient_cardinality(self, patient_id: str) -> None:
         """Move a completed patient's cardinality counts into compact CardinalityStats arrays."""
         rel = self.relational
@@ -1682,6 +1687,7 @@ class Aggregator:
                 del rel.cardinality_by_patient[rt]
 
         enc_ids = rel.patient_to_encounters.pop(patient_id, set())
+        self.structure.flush_patient(patient_id, enc_ids)
         if enc_ids:
             rel._encounters_per_patient.add(len(enc_ids))
         for enc_id in enc_ids:
@@ -2076,7 +2082,8 @@ def export_all_results(
         dedup_counts: Counter,
         output_dir: Path,
         verbose: bool = True,
-        group_results: Optional[Dict[str, Dict[str, ResourceTypeStatistics]]] = None
+        group_results: Optional[Dict[str, Dict[str, ResourceTypeStatistics]]] = None,
+        structure: Optional[StructureStats] = None
 ) -> Dict[str, Path]:
     """Export all analysis results."""
     output_dir = Path(output_dir)
@@ -2147,6 +2154,15 @@ def export_all_results(
     )
     if verbose:
         print(f"  Structural depth: {len(structural['depth_by_type'])} resource types")
+
+    # Structure overviews (profile coverage, encounter structure, medication patterns)
+    if structure is not None:
+        structure.finalize()
+        output_files.update(structure.export(output_dir, unique_patients,
+                                             len(relational.known_ids.get('Encounter', set()))))
+        if verbose:
+            print(f"  Structure: {len(structure.encounters)} encounter patterns, "
+                  f"{len(structure.medication)} medication patterns")
 
     return output_files
 
@@ -2492,7 +2508,8 @@ def run_profiler(config: ProfilerConfig) -> dict:
 
     try:
         output_files = export_all_results(results, relational, dedup_counts, timestamped_output_dir, verbose,
-                                          group_results=aggregator.get_group_results())
+                                          group_results=aggregator.get_group_results(),
+                                          structure=aggregator.structure)
     except Exception as e:
         output_files = {}
         error_log.append(f"Export failed: {type(e).__name__}: {e}\n{traceback.format_exc()}")

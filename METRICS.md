@@ -125,6 +125,23 @@ not split. The group values are found during the scan, nothing has to be configu
 
 ---
 
+## v2.1: structure overviews (`scripts/v2/structure.py`, output format 5)
+
+Three small tables that are filled during the normal scan (no extra pass over the data).
+
+| File | One row per | Content |
+|---|---|---|
+| `08_profile_coverage.csv` | resource type and `meta.profile` | `resources`, `resource_share_of_type`, `patients` / `patient_share` (patients with at least one such resource), `encounters` / `encounter_share`. Resources without profile appear as `(ohne)`. Needs the relational analysis (not written with `--no-relations`). |
+| `09_encounter_structure.csv` | combination of `class`, `type`, `partOf` present, `serviceType` present | `encounters`, `share`. In the KDS the contact level (Einrichtungs-, Abteilungs-, Versorgungsstellenkontakt) is a code in `Encounter.type`. |
+| `10_medication_patterns.csv` | structure variant of a medication resource | `medication_x` (Reference to which type, or CodeableConcept), `code_systems`, `links` (`basedOn`, `partOf`, `request`, ... with target type, e.g. `request→MedicationRequest`), `ingredients`, `has_dosage`, `has_encounter`, `resources`, `share_of_type`. |
+
+- `patient_share` and `encounter_share` use the unique patients and encounters of the run as denominator.
+- Profile URLs are kept with their version (`url|1.0.0`). Beyond 512 distinct profiles, further ones are collected in `(andere)`.
+- Medication patterns: the `links` column gives the edges of a structure diagram, the rows the node variants. Beyond 5,000 patterns the rest is collected in `(andere)`.
+- In server mode, only patient-linked resources are seen: `Medication` resources that are not referenced from a patient's data do not appear.
+
+---
+
 ## Key distinctions
 
 **`presence_rate` vs. `coverage_rate`**
