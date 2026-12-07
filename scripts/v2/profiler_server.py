@@ -252,7 +252,7 @@ def merge_type_stats(dst, src) -> None:
 
 
 # =============================================================================
-# STRUCTURE OVERVIEWS (v2.1)
+# STRUCTURE OVERVIEWS (v2)
 # =============================================================================
 # FHIRScan v2 — structure overviews (output format 5).
 #
