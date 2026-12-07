@@ -498,7 +498,9 @@ class ProfilerConfig:
     max_value_length: int = 200
     hll_precision: int = 14
     hll_threshold: int = 10000
-    fhir_type_sample_size: int = 1000    # FHIR type detection runs on the first N values per field only
+    # FHIR type detection checks every value up to N per field, then every 100th, counted 100 times:
+    # the first values alone can give the wrong type (e.g. integers first, decimals overall)
+    fhir_type_sample_size: int = 1000
     inline_extensions: bool = True
     verbose: bool = True
     run_name: Optional[str] = None          # custom output subfolder name; defaults to timestamp
@@ -1979,17 +1981,20 @@ class Aggregator:
 
             if python_type not in ('array', 'object'):
                 field_stats.add_value(value, python_type)
-                # Type detection is regex-heavy; the first N values per field are enough
-                # to determine the dominant FHIR type (only the most common one is exported)
-                if field_stats.value_count <= fhir_type_sample_size:
+                # Type detection is regex-heavy: every value up to N, then every 100th (see ProfilerConfig)
+                vc = field_stats.value_count
+                if vc <= fhir_type_sample_size or vc % 100 == 0:
                     field_name = path.rstrip('[]').rsplit('.', 1)[-1]
-                    field_stats.fhir_types[detect_fhir_type(value, field_name)] += 1
+                    field_stats.fhir_types[detect_fhir_type(value, field_name)] += \
+                        1 if vc <= fhir_type_sample_size else 100   # stands for 100 values
             elif python_type == 'object':
                 field_stats.types_seen[python_type] += 1
                 field_stats.value_count += 1
-                if field_stats.value_count <= fhir_type_sample_size:
+                vc = field_stats.value_count
+                if vc <= fhir_type_sample_size or vc % 100 == 0:
                     field_name = path.rstrip('[]').rsplit('.', 1)[-1]
-                    field_stats.fhir_types[detect_fhir_type(value, field_name)] += 1
+                    field_stats.fhir_types[detect_fhir_type(value, field_name)] += \
+                        1 if vc <= fhir_type_sample_size else 100   # stands for 100 values
             else:  # array
                 # The list itself is not a value: value_count counts items only (format 3; format 1-2 counted it too)
                 field_stats.types_seen[python_type] += 1
