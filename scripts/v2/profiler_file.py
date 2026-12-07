@@ -5,15 +5,9 @@
 FHIRScan v2 — FHIR Dataset Profiler
 ====================================
 
-v2: Every resource type is additionally profiled per group, e.g. Observation per category and Encounter
-per class (see GROUPING below). All per-type outputs of v1 are still written (the type level is the merge of
-its groups), plus *_by_<field>_fields.csv, 03_cardinality_by_group.csv and 04_data_quality_by_group.csv.
-v2.1: + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
-v2.2: no top values for fields that directly identify a patient (note in the top_values column).
-v2.3: values with equal counts are listed sorted by value, so the output does not depend on the order of
-      the data. A malformed resource is skipped and logged instead of ending its file; errors are written
-      as they happen; Ctrl+C exports partial results; progress every 1,000,000 resources; constant memory
-      for structure statistics; Bundles inside Bundles are unpacked.
+v2 (compared to v1): every resource type is additionally profiled per group, e.g. Observation per category
+and Encounter per class (see GROUPING below). Added are structure overviews, and fields that directly
+identify a patient get no top values. All per-type outputs of v1 are still written.
 
 Analysiert FHIR-Datensatze (HL7 FHIR R4B) im JSON- und NDJSON-Format und erstellt
 ein umfassendes statistisches Profil über alle enthaltenen Ressourcen und Felder.
@@ -112,11 +106,9 @@ _BERLIN_TZ = ZoneInfo('Europe/Berlin')
 # Format 3: value_count no longer counts lists themselves (only items).
 # Format 4 (v2): additional per-group outputs; top values and distinct counts per type are merged from the
 #                groups (exact until a field switches to HyperLogLog). The DIZ report reads every format.
-# Format 5 (v2.1): + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
-# Format 6 (v2.2): no top values for fields that directly identify a patient (see PATIENT_ID_PATH);
+# Format 5: + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
+# Format 6: no top values for fields that directly identify a patient (see PATIENT_ID_PATH);
 #                 their top_values column holds a note instead. Counts and distinct counts are unchanged.
-# v2.3 keeps format 6: values with equal counts are sorted by value (top_values, detected types);
-# robustness, memory and progress changes do not alter the results.
 FHIRSCAN_VERSION = "2.3"
 OUTPUT_FORMAT = 6
 
