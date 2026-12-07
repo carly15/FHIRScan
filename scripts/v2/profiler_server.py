@@ -10,6 +10,9 @@ per class (see GROUPING below). All per-type outputs of v1 are still written (th
 its groups), plus *_by_<field>_fields.csv, 03_cardinality_by_group.csv and 04_data_quality_by_group.csv.
 v2.1: + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
 v2.2: no top values for fields that directly identify a patient (note in the top_values column).
+v2.3: values with equal counts are listed sorted by value, so the output does not depend on the order of
+      the data. Server: --timeout (default 120 s), default page size 5000, credentials from the
+      environment (FHIRSCAN_TOKEN, FHIRSCAN_AUTH_USER, FHIRSCAN_AUTH_PASSWORD).
 
 Connects to a FHIR R4 server (tested on Blaze) and builds a comprehensive
 statistical profile of all patient resources.
@@ -51,17 +54,18 @@ Usage
 
 Options
 -------
-    --token TOKEN         Bearer token for authentication
-    --auth-user USER      Username for Basic Auth
-    --auth-password PASS  Password for Basic Auth
+    --token TOKEN         Bearer token for authentication (or env FHIRSCAN_TOKEN)
+    --auth-user USER      Username for Basic Auth (or env FHIRSCAN_AUTH_USER)
+    --auth-password PASS  Password for Basic Auth (or env FHIRSCAN_AUTH_PASSWORD)
     --no-verify-ssl       Disable SSL certificate verification (self-signed certs)
     --limit N             Stop after N patients (test runs)
     --request-delay SEC   Pause between patients in seconds (server throttling)
     --max-retries N       Retry attempts for transient errors incl. timeouts (default: 3)
-    --page-size N         Resources per page (default: 1000)
+    --page-size N         Resources per page (default: 5000)
+    --timeout SEC         Seconds to wait for one page before retrying (default: 120)
     --skip-types TYPES    Comma-separated resource types to exclude (e.g. Binary)
     --run-name NAME       Custom output subfolder name (default: timestamp)
-    --workers N           Parallel fetch threads (default: 1 = sequential)
+    --workers N           Parallel fetch threads (default: 1 = sequential; tested and recommended: 4)
     --no-relations        Skip relational analysis
     --quiet               Suppress progress output
 
@@ -94,12 +98,14 @@ Named classes and functions are also listed in your IDE's Outline/Structure pane
     └── CLI ENTRY POINT ────── main()
 """
 
+import os
 import sys
 import time
 import json
 import csv
 import math
 import hashlib
+import heapq
 import argparse
 import re
 import signal
@@ -120,8 +126,10 @@ try:
     # Optional: orjson decodes JSON 3-5x faster than the standard library
     import orjson
     _json_loads = orjson.loads
+    JSON_DECODER = 'orjson'
 except ImportError:
     _json_loads = json.loads
+    JSON_DECODER = 'json (standard library; pip install orjson is faster)'
 
 _BERLIN_TZ = ZoneInfo('Europe/Berlin')
 
@@ -132,7 +140,8 @@ _BERLIN_TZ = ZoneInfo('Europe/Berlin')
 # Format 5 (v2.1): + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
 # Format 6 (v2.2): no top values for fields that directly identify a patient (see PATIENT_ID_PATH);
 #                 their top_values column holds a note instead. Counts and distinct counts are unchanged.
-FHIRSCAN_VERSION = "2.2"
+# v2.3 keeps format 6: values with equal counts are sorted by value (top_values, detected types).
+FHIRSCAN_VERSION = "2.3"
 OUTPUT_FORMAT = 6
 
 
@@ -238,7 +247,7 @@ def merge_field_stats(dst, src) -> None:
         for value in src.exact_values:
             dst.hll.add(value)
         extra = src.value_counter
-    dst._hll_sample = (Counter(dict(dst._hll_sample or [])) + extra).most_common(dst.top_n)
+    dst._hll_sample = top_items(Counter(dict(dst._hll_sample or [])) + extra, dst.top_n)
 
 
 def merge_type_stats(dst, src) -> None:
@@ -479,7 +488,8 @@ class ProfilerConfig:
     auth_user: Optional[str] = None      # Username for Basic Auth
     auth_password: Optional[str] = None  # Password for Basic Auth
     verify_ssl: bool = True              # Set False for self-signed certificates
-    page_size: int = 1000              # resources per page for Patient and $everything queries
+    page_size: int = 5000              # resources per page for Patient and $everything queries
+    request_timeout: int = 120         # seconds to wait for one page; larger pages need longer
     patient_limit: Optional[int] = None  # stop after N patients (None = all); for test runs
     request_delay: float = 0.0          # seconds to wait between patients; use to avoid overloading the server
     max_retries: int = 3                 # retry attempts for transient HTTP errors (429, 5xx, timeouts)
@@ -530,6 +540,12 @@ class ProfilerConfig:
 # =============================================================================
 # UTILITIES
 # =============================================================================
+
+def top_items(counter: Counter, n: int) -> List[Tuple[Any, int]]:
+    """The n most frequent items, ties sorted by value: the result does not depend on the order of the data
+    (e.g. on how many workers fetched it). Counter.most_common() keeps insertion order for ties."""
+    return heapq.nsmallest(n, counter.items(), key=lambda kv: (-kv[1], kv[0]))
+
 
 def get_python_type(value: Any) -> str:
     """Get a readable type name for a value."""
@@ -1164,7 +1180,7 @@ class FieldStatistics:
             self.hll.add(val)
         self.exact_values = None
         # Save top-N snapshot as format examples; clear counter (won't be updated further)
-        self._hll_sample = self.value_counter.most_common(self.top_n)
+        self._hll_sample = top_items(self.value_counter, self.top_n)
         self.value_counter = Counter()
 
     def mark_resource_presence(self) -> None:
@@ -1186,11 +1202,11 @@ class FieldStatistics:
             return []
         if self.hll is not None:
             return self._hll_sample or []
-        return self.value_counter.most_common(self.top_n)
+        return top_items(self.value_counter, self.top_n)
 
     @property
     def detected_python_types(self) -> List[str]:
-        return [t for t, _ in self.types_seen.most_common()]
+        return [t for t, _ in top_items(self.types_seen, len(self.types_seen))]
 
     @property
     def has_type_inconsistency(self) -> bool:
@@ -1202,7 +1218,7 @@ class FieldStatistics:
         """Most frequently detected FHIR complex datatype, or empty string if none."""
         if not self.fhir_types:
             return ''
-        return self.fhir_types.most_common(1)[0][0]
+        return top_items(self.fhir_types, 1)[0][0]
 
     @property
     def numeric_mean(self) -> Optional[float]:
@@ -1633,7 +1649,7 @@ def make_session(
     session.headers['Content-Type'] = 'application/fhir+json'
     if auth_token:
         session.headers['Authorization'] = f'Bearer {auth_token}'
-    if auth_user and auth_password:
+    elif auth_user and auth_password:     # never both: session.auth would replace the Bearer header
         session.auth = (auth_user, auth_password)
     session.verify = verify_ssl
     if not verify_ssl:
@@ -1682,7 +1698,7 @@ def _get_with_retry(
         session: requests.Session,
         url: str,
         max_retries: int = 3,
-        timeout: int = 60
+        timeout: int = 120
 ) -> requests.Response:
     """GET with exponential backoff for transient errors (429, 5xx, timeouts, dropped connections)."""
     for attempt in range(max_retries + 1):
@@ -1714,11 +1730,12 @@ def _get_with_retry(
 def _follow_pages(
         session: requests.Session,
         url: str,
-        max_retries: int = 3
+        max_retries: int = 3,
+        timeout: int = 120
 ) -> Generator[Dict, None, None]:
     """Fetch a paginated FHIR Bundle sequence, yielding one Bundle per page."""
     while url:
-        response = _get_with_retry(session, url, max_retries=max_retries)
+        response = _get_with_retry(session, url, max_retries=max_retries, timeout=timeout)
         bundle = _json_loads(response.content)
         yield bundle
         url = next(
@@ -1741,11 +1758,12 @@ def fetch_patient_ids(
         session: requests.Session,
         base_url: str,
         page_size: int = 100,
-        max_retries: int = 3
+        max_retries: int = 3,
+        timeout: int = 120
 ) -> Generator[str, None, None]:
     """Stream patient IDs from GET /Patient, following pagination."""
     url = f"{base_url}/Patient?_count={page_size}&_elements=id"
-    for bundle in _follow_pages(session, url, max_retries=max_retries):
+    for bundle in _follow_pages(session, url, max_retries=max_retries, timeout=timeout):
         for entry in bundle.get('entry', []):
             pid = entry.get('resource', {}).get('id')
             if pid:
@@ -1757,7 +1775,8 @@ def fetch_patient_resources(
         base_url: str,
         patient_id: str,
         page_size: int = 100,
-        max_retries: int = 3
+        max_retries: int = 3,
+        timeout: int = 120
 ) -> List[Dict]:
     """Fetch all resources for a patient via $everything, following pagination.
 
@@ -1766,7 +1785,7 @@ def fetch_patient_resources(
     """
     url = f"{base_url}/Patient/{patient_id}/$everything?_count={page_size}"
     resources: List[Dict] = []
-    for bundle in _follow_pages(session, url, max_retries=max_retries):
+    for bundle in _follow_pages(session, url, max_retries=max_retries, timeout=timeout):
         for entry in bundle.get('entry', []):
             resource = entry.get('resource')
             if resource and isinstance(resource, dict):
@@ -1787,6 +1806,7 @@ def _fetch_patient_bundle(
         page_size: int,
         max_retries: int,
         request_delay: float,
+        timeout: int,
 ) -> Tuple[str, List[Dict]]:
     """Fetch all resources for one patient. Worker function for the prefetch thread pool.
 
@@ -1796,7 +1816,7 @@ def _fetch_patient_bundle(
     if not hasattr(_thread_local, 'session'):
         _thread_local.session = make_session(auth_token, auth_user, auth_password, verify_ssl)
     resources = fetch_patient_resources(
-        _thread_local.session, base_url, patient_id, page_size, max_retries
+        _thread_local.session, base_url, patient_id, page_size, max_retries, timeout
     )
     if request_delay > 0:
         time.sleep(request_delay)
@@ -2576,9 +2596,11 @@ def write_run_summary(
     _section("CONFIGURATION")
     lines.append(f"Top-N values:        {config.top_values_limit}")
     lines.append(f"Page size:           {config.page_size}")
+    lines.append(f"Request timeout:     {config.request_timeout}s")
     lines.append(f"Max retries:         {config.max_retries}")
     lines.append(f"Request delay:       {config.request_delay}s")
     lines.append(f"Workers:             {config.workers}")
+    lines.append(f"JSON decoder:        {JSON_DECODER}")
     lines.append(f"Relational analysis: {'enabled' if config.analyze_relations else 'disabled'}")
     lines.append(f"Skip types:          {', '.join(sorted(config.skip_types)) or '(none)'}")
     lines.append(f"Dedup types:         {', '.join(sorted(config.dedup_types)) or '(none)'}")
@@ -2699,7 +2721,8 @@ def run_profiler(config: ProfilerConfig) -> dict:
     patient_ids: List[str] = []
     try:
         for pid in fetch_patient_ids(session, config.server_base_url,
-                                     max(config.page_size, 1000), config.max_retries):
+                                     max(config.page_size, 1000), config.max_retries,
+                                     config.request_timeout):
             patient_ids.append(pid)
             if config.patient_limit and len(patient_ids) >= config.patient_limit:
                 break
@@ -2775,6 +2798,7 @@ def run_profiler(config: ProfilerConfig) -> dict:
                         config.auth_token, config.auth_user, config.auth_password,
                         config.verify_ssl, config.server_base_url, pid,
                         config.page_size, config.max_retries, config.request_delay,
+                        config.request_timeout,
                     )
                     active[f] = pid
                     return True
@@ -2804,7 +2828,7 @@ def run_profiler(config: ProfilerConfig) -> dict:
                 try:
                     resources = fetch_patient_resources(
                         session, config.server_base_url, patient_id,
-                        config.page_size, config.max_retries)
+                        config.page_size, config.max_retries, config.request_timeout)
                 except Exception as e:
                     _handle_patient(patient_id, None, e)
                 else:
@@ -2929,14 +2953,20 @@ Examples:
 
     parser.add_argument('server_url', type=str, help='Base URL of the FHIR server')
     parser.add_argument('output_dir', type=Path, help='Directory for output files')
-    parser.add_argument('--token', type=str, default=None, help='Bearer token for authentication')
-    parser.add_argument('--auth-user', type=str, default=None, help='Username for Basic Auth')
-    parser.add_argument('--auth-password', type=str, default=None, help='Password for Basic Auth')
+    # Credentials may also come from the environment, so the password is not in the shell history
+    parser.add_argument('--token', type=str, default=os.environ.get('FHIRSCAN_TOKEN'),
+                        help='Bearer token for authentication (default: env FHIRSCAN_TOKEN)')
+    parser.add_argument('--auth-user', type=str, default=os.environ.get('FHIRSCAN_AUTH_USER'),
+                        help='Username for Basic Auth (default: env FHIRSCAN_AUTH_USER)')
+    parser.add_argument('--auth-password', type=str, default=os.environ.get('FHIRSCAN_AUTH_PASSWORD'),
+                        help='Password for Basic Auth (default: env FHIRSCAN_AUTH_PASSWORD)')
     parser.add_argument('--no-verify-ssl', action='store_true', help='Disable SSL certificate verification (e.g. for self-signed certs)')
     parser.add_argument('--limit', type=int, default=None, help='Stop after N patients (for test runs)')
     parser.add_argument('--request-delay', type=float, default=0.0, help='Seconds to wait between patients (default: 0)')
     parser.add_argument('--max-retries', type=int, default=3, help='Retries for transient server errors and timeouts (default: 3)')
-    parser.add_argument('--page-size', type=int, default=1000, help='Resources per page (default: 1000)')
+    parser.add_argument('--page-size', type=int, default=5000, help='Resources per page (default: 5000)')
+    parser.add_argument('--timeout', type=int, default=120,
+                        help='Seconds to wait for one page before retrying (default: 120)')
     parser.add_argument('--top-n', type=int, default=20, help='Top values to track (default: 20)')
     parser.add_argument('--hll-precision', type=int, default=14, help='HyperLogLog precision (default: 14)')
     parser.add_argument('--hll-threshold', type=int, default=10000, help='HLL switch threshold (default: 10000)')
@@ -2959,7 +2989,8 @@ Examples:
     parser.add_argument('--run-name', type=str, default=None,
                         help='Custom name for the output subfolder (default: timestamp)')
     parser.add_argument('--workers', type=int, default=1,
-                        help='Parallel fetch threads (default: 1 = sequential). '
+                        help='Parallel fetch threads (default: 1 = sequential; tested and recommended: 4, '
+                             'agree on it with the server operator). '
                              'With N>1, N threads fetch patient resources concurrently '
                              'while the main thread processes them. '
                              '--request-delay applies per worker thread.')
@@ -2981,6 +3012,7 @@ Examples:
         request_delay=args.request_delay,
         max_retries=args.max_retries,
         page_size=args.page_size,
+        request_timeout=args.timeout,
         top_values_limit=args.top_n,
         hll_precision=args.hll_precision,
         hll_threshold=args.hll_threshold,
@@ -3019,10 +3051,11 @@ elif __name__ == '__main__':
     VERIFY_SSL = True             # Set False for self-signed certificates
 
     # Performance
-    WORKERS       = 1             # parallel fetch threads (1 = sequential)
+    WORKERS       = 1             # parallel fetch threads (1 = sequential; recommended: 4)
     REQUEST_DELAY = 0.0           # seconds to wait between patients (server throttling)
     MAX_RETRIES   = 3             # retry attempts for transient errors (429, 5xx)
-    PAGE_SIZE     = 1000          # resources per page
+    PAGE_SIZE     = 5000          # resources per page
+    TIMEOUT       = 120           # seconds to wait for one page before retrying
 
     # Scope
     PATIENT_LIMIT = None          # stop after N patients; None = all
@@ -3039,6 +3072,7 @@ elif __name__ == '__main__':
         request_delay=REQUEST_DELAY,
         max_retries=MAX_RETRIES,
         page_size=PAGE_SIZE,
+        request_timeout=TIMEOUT,
         patient_limit=PATIENT_LIMIT,
         skip_types=SKIP_TYPES,
         verbose=True,

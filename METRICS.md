@@ -52,7 +52,7 @@ The most detailed output. Contains value statistics for every observed field pat
 | `missing_rate` | `1 - presence_rate` |
 | `value_count` | **Total values seen including duplicates.** For repeated elements (e.g. `coding` arrays) this can exceed `resources_with_field`. Lists themselves are not counted, only their items (output format 3; runs of format 1 and 2 additionally counted every list once, so `value_count` was inflated for list fields) |
 | `unique_count` | Number of **distinct** values observed |
-| `unique_count_approximate` | `True` if the distinct count is a HyperLogLog estimate rather than an exact count (triggered above ~1 000 distinct values) |
+| `unique_count_approximate` | `True` if the distinct count is a HyperLogLog estimate rather than an exact count (triggered above 10,000 distinct values, `--hll-threshold`; the top values are then frozen at that moment) |
 | `detected_python_types` | Observed Python types for this field |
 | `detected_fhir_type` | Inferred FHIR type (e.g. `CodeableConcept`, `Reference`, `Quantity`, `dateTime`) |
 | `has_type_inconsistency` | `True` if multiple different types were observed for this field |
@@ -61,7 +61,7 @@ The most detailed output. Contains value statistics for every observed field pat
 | `numeric_max` | Maximum numeric value |
 | `numeric_mean` | Mean of all numeric values |
 | `numeric_stdev` | Standard deviation of numeric values |
-| `top_values` | Up to 20 most frequent values with occurrence counts, as JSON |
+| `top_values` | Up to 20 most frequent values with occurrence counts, as JSON. Equal counts are sorted by value (v2.3) |
 
 ---
 
@@ -154,6 +154,15 @@ Affected field paths (the same in `{ResourceType}_fields.csv` and the per-group 
 
 Not affected: resource ids of other types, other references (e.g. to Encounter or Medication), other identifiers
 (e.g. `Observation.identifier[].value`) and all other fields. Their top values are listed as before.
+
+---
+
+## v2.3: order-independent top values (output format 6 unchanged)
+
+Values with equal counts are sorted by value in `top_values`, `detected_python_types` and `detected_fhir_type`.
+Before, ties kept the order in which the values first appeared, so runs with several workers (`--workers`) could list
+different values at the top-20 cutoff. Counts, rates and all other columns are unchanged. Still order-dependent: the
+top values of fields that switch to HyperLogLog, because they are frozen at the switch.
 
 ---
 

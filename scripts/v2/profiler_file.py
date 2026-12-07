@@ -10,6 +10,8 @@ per class (see GROUPING below). All per-type outputs of v1 are still written (th
 its groups), plus *_by_<field>_fields.csv, 03_cardinality_by_group.csv and 04_data_quality_by_group.csv.
 v2.1: + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
 v2.2: no top values for fields that directly identify a patient (note in the top_values column).
+v2.3: values with equal counts are listed sorted by value, so the output does not depend on the order of
+      the data.
 
 Analysiert FHIR-Datensatze (HL7 FHIR R4B) im JSON- und NDJSON-Format und erstellt
 ein umfassendes statistisches Profil über alle enthaltenen Ressourcen und Felder.
@@ -83,6 +85,7 @@ import json
 import csv
 import math
 import hashlib
+import heapq
 import argparse
 import re
 from pathlib import Path
@@ -108,7 +111,8 @@ _BERLIN_TZ = ZoneInfo('Europe/Berlin')
 # Format 5 (v2.1): + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
 # Format 6 (v2.2): no top values for fields that directly identify a patient (see PATIENT_ID_PATH);
 #                 their top_values column holds a note instead. Counts and distinct counts are unchanged.
-FHIRSCAN_VERSION = "2.2"
+# v2.3 keeps format 6: values with equal counts are sorted by value (top_values, detected types).
+FHIRSCAN_VERSION = "2.3"
 OUTPUT_FORMAT = 6
 
 
@@ -214,7 +218,7 @@ def merge_field_stats(dst, src) -> None:
         for value in src.exact_values:
             dst.hll.add(value)
         extra = src.value_counter
-    dst._hll_sample = (Counter(dict(dst._hll_sample or [])) + extra).most_common(dst.top_n)
+    dst._hll_sample = top_items(Counter(dict(dst._hll_sample or [])) + extra, dst.top_n)
 
 
 def merge_type_stats(dst, src) -> None:
@@ -481,6 +485,12 @@ class ProfilerConfig:
 # =============================================================================
 # UTILITIES
 # =============================================================================
+
+def top_items(counter: Counter, n: int) -> List[Tuple[Any, int]]:
+    """The n most frequent items, ties sorted by value: the result does not depend on the order of the data
+    (e.g. on how many workers fetched it). Counter.most_common() keeps insertion order for ties."""
+    return heapq.nsmallest(n, counter.items(), key=lambda kv: (-kv[1], kv[0]))
+
 
 def safe_json_load(file_path: Path, errors: List[str]) -> Generator[dict, None, None]:
     """Load JSON or NDJSON file, yielding parsed objects. Invalid content is appended to `errors`."""
@@ -1116,7 +1126,7 @@ class FieldStatistics:
             self.hll.add(val)
         self.exact_values = None
         # Save top-N snapshot as format examples; clear counter (won't be updated further)
-        self._hll_sample = self.value_counter.most_common(self.top_n)
+        self._hll_sample = top_items(self.value_counter, self.top_n)
         self.value_counter = Counter()
 
     def mark_resource_presence(self) -> None:
@@ -1138,11 +1148,11 @@ class FieldStatistics:
             return []
         if self.hll is not None:
             return self._hll_sample or []
-        return self.value_counter.most_common(self.top_n)
+        return top_items(self.value_counter, self.top_n)
 
     @property
     def detected_python_types(self) -> List[str]:
-        return [t for t, _ in self.types_seen.most_common()]
+        return [t for t, _ in top_items(self.types_seen, len(self.types_seen))]
 
     @property
     def has_type_inconsistency(self) -> bool:
@@ -1154,7 +1164,7 @@ class FieldStatistics:
         """Most frequently detected FHIR complex datatype, or empty string if none."""
         if not self.fhir_types:
             return ''
-        return self.fhir_types.most_common(1)[0][0]
+        return top_items(self.fhir_types, 1)[0][0]
 
     @property
     def numeric_mean(self) -> Optional[float]:

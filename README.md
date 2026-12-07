@@ -61,6 +61,7 @@ If any of the above matters for your analysis, export the data first and use `pr
 - **Per-group profiling (v2)** — Observation, Procedure, Encounter and others are additionally profiled per group (e.g. by `category` or `class`); the groups are discovered during the scan
 - **Structure overviews (v2.1)** — profile coverage per patient and encounter, encounter structure (class, type, `partOf`), and structure patterns of the medication resources
 - **No top values for direct patient identifiers (v2.2)** — `Patient.id` and the patient link of every resource are counted but their values are never listed
+- **Order-independent top values (v2.3)** — values with equal counts are sorted by value, so runs with 1 or 4 workers give the same output; server mode also gets `--timeout`, page size 5000 by default and credentials from environment variables
 - **FHIR R4B type detection** — two-layer strategy: structural dict fingerprinting + normative field-name lookup
 - **Numeric statistics** — min, max, mean, and standard deviation for every integer and float field (Welford's online algorithm — no values stored)
 - **HyperLogLog cardinality estimation** — memory-efficient unique-value counting; switches automatically at a configurable threshold
@@ -79,7 +80,7 @@ If any of the above matters for your analysis, export the data first and use `pr
 
 - Python 3.9+ (`profiler_server.py`: Python 3.11+)
 - `requests` — required for `profiler_server.py` only (`pip install requests`)
-- `orjson` — optional, speeds up JSON decoding in `profiler_server.py` (`pip install orjson`)
+- `orjson` — optional, speeds up JSON decoding in `profiler_server.py` (`pip install orjson`); `00_run_summary.txt` shows which decoder was used
 
 ---
 
@@ -130,10 +131,12 @@ python profiler_server.py http://localhost:8080/fhir ./output --limit 100 --requ
 # Bearer token authentication
 python profiler_server.py https://myserver/fhir ./output --token <bearer_token>
 
-# Basic Auth + self-signed certificate
-python profiler_server.py https://myserver/fhir ./output --auth-user admin --auth-password secret --no-verify-ssl
+# Basic Auth + self-signed certificate; credentials from the environment keep the password out of the shell history
+export FHIRSCAN_AUTH_USER=admin
+read -s FHIRSCAN_AUTH_PASSWORD && export FHIRSCAN_AUTH_PASSWORD
+python profiler_server.py https://myserver/fhir ./output --no-verify-ssl
 
-# Parallel fetch — 4 threads fetch patient bundles while the main thread processes
+# Parallel fetch — 4 threads fetch patient bundles while the main thread processes (recommended, see below)
 python profiler_server.py http://localhost:8080/fhir ./output --workers 4
 
 # Skip large binary resources
@@ -142,15 +145,16 @@ python profiler_server.py http://localhost:8080/fhir ./output --skip-types Binar
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--token TOKEN` | Bearer token for authentication | none |
-| `--auth-user USER` | Username for Basic Auth | none |
-| `--auth-password PASS` | Password for Basic Auth | none |
+| `--token TOKEN` | Bearer token for authentication; takes precedence over Basic Auth | env `FHIRSCAN_TOKEN` |
+| `--auth-user USER` | Username for Basic Auth | env `FHIRSCAN_AUTH_USER` |
+| `--auth-password PASS` | Password for Basic Auth | env `FHIRSCAN_AUTH_PASSWORD` |
 | `--no-verify-ssl` | Disable SSL certificate verification (e.g. for self-signed certs) | off |
 | `--limit N` | Stop after N patients (for test runs) | all |
 | `--request-delay SEC` | Pause between patients per worker thread to avoid overloading the server | 0 |
-| `--workers N` | Parallel fetch threads; N threads fetch patient bundles concurrently while the main thread processes them | 1 |
+| `--workers N` | Parallel fetch threads; N threads fetch patient bundles concurrently while the main thread processes them. Recommended: 4 | 1 |
 | `--max-retries N` | Retry attempts for transient server errors (429, 5xx, timeouts, dropped connections) | 3 |
-| `--page-size N` | Resources per page for pagination | 1000 |
+| `--page-size N` | Resources per page for pagination; servers may cap it lower (then nothing breaks, it is just slower) | 5000 |
+| `--timeout SEC` | Seconds to wait for one page before retrying; raise it if large patients time out | 120 |
 | `--top-n N` | Most frequent values to track per field | 20 |
 | `--skip-types TYPES` | Comma-separated resource types to exclude (e.g. `Binary`) | none |
 | `--dedup-types TYPES` | Resource types that may appear in multiple patient bundles and need deduplication | `Medication,Location` |
@@ -164,6 +168,20 @@ To run from an IDE instead of the terminal, edit the `if __name__ == '__main__':
 The server profiler verifies the connection via `/metadata` before processing and prints server name and FHIR version. Progress is reported every 500 patients with throughput, ETA, and peak RAM usage.
 
 All patient IDs are loaded before processing starts. A patient whose `$everything` bundle cannot be fetched completely is skipped (never profiled partially) and logged. If a run is aborted — Ctrl+C, SIGTERM, an unexpected error, or 50 consecutive failed patients (e.g. an expired token) — the partial results are still exported and `00_run_summary.txt` is marked `ABORTED`. Errors are written to `99_errors.txt` as they occur, so the file survives even a hard kill (e.g. by the OOM killer).
+
+#### Running at a DIZ
+
+Most of the run time is spent waiting for the server, so fetching in parallel and in larger pages pays off. The client's memory stays the same: workers hold at most 2 × workers patients in flight.
+
+```bash
+python profiler_server.py https://fhir.example-diz.de/fhir ./output --workers 4   # page size 5000 is the default
+```
+
+- **Agree on the worker count with the DIZ.** Every worker is one more parallel `$everything` request on their production FHIR server. 4 workers are tested; more have not been tested.
+- **Calibrate first.** Run `--limit 5000` once with `--workers 1 --page-size 1000` and once with `--workers 4`. The ratio of the two run times shows the gain at this site and lets you estimate the full run.
+- **Avoid proxies.** `requests` uses the proxy set in `HTTP_PROXY` / `HTTPS_PROXY`. If the FHIR server is in the same network, exempt it: `export NO_PROXY=fhir.example-diz.de`. An intercepting proxy can slow down every request by seconds.
+- **Watch `99_errors.txt` early on.** Timeouts on large patients mean the patient is skipped. If they appear, raise `--timeout` or lower `--page-size`.
+- With several workers, patients finish in a different order. All counts and statistics are independent of that order. Only the top values of fields with more than 10,000 distinct values (frozen when the field switches to HyperLogLog) can differ between two runs.
 
 ---
 
