@@ -171,7 +171,7 @@ All patient IDs are loaded before processing starts. A patient whose `$everythin
 
 #### Running at a DIZ
 
-A full scan of a large DIZ takes hours to days. Where the time goes differs from site to site: the profiler machine, the FHIR server or the network. A short test run shows which, and each needs a different fix.
+A full scan of a large site takes hours to days. Where the time goes differs from site to site: the machine running the profiler, the FHIR server or the network. A short test run shows which, and each needs a different fix.
 
 ```bash
 python profiler_server.py https://fhir.example-diz.de/fhir ./output --workers 4   # page size 5000 is the default
@@ -179,32 +179,33 @@ python profiler_server.py https://fhir.example-diz.de/fhir ./output --workers 4 
 
 **Before the run**
 
-- **Agree on the worker count with the DIZ.** Every worker is one more parallel `$everything` request on their production FHIR server. 4 workers are tested; more have not been tested.
-- **Install `orjson`** if the machine allows it (`pip install orjson`). It decodes JSON 3 to 5 times faster. `00_run_summary.txt` shows which decoder was used.
-- **Avoid proxies.** `requests` uses the proxy set in `HTTP_PROXY` / `HTTPS_PROXY`. If the FHIR server is in the same network, exempt it: `export NO_PROXY=fhir.example-diz.de`. An intercepting proxy can slow down every request by seconds.
+- **Check the load on your FHIR server.** Every worker is one more parallel `$everything` request. 4 workers are tested; more have not been tested. If other systems use the same server, consider starting the run at night or on the weekend.
+- **Install `orjson`** if the machine allows it (`pip install orjson`). It decodes JSON faster than the standard library, which can shorten the run if the profiler machine is the bottleneck. `00_run_summary.txt` shows which decoder was used.
+- **Check for a proxy.** If a proxy is set on the machine (`env | grep -i proxy`), `requests` also sends the requests to the FHIR server through it, which can slow down the run. If the FHIR server can be reached directly, exempt it: `export NO_PROXY=fhir.example-diz.de`.
+- **Pass credentials as environment variables** (`FHIRSCAN_AUTH_USER`, `FHIRSCAN_AUTH_PASSWORD` or `FHIRSCAN_TOKEN`), so the password does not end up in the shell history.
 
 **Test run: find the bottleneck**
 
 Run `--limit 5000 --workers 4` (about 15 to 30 minutes) and check two things while it runs:
 
 1. **CPU of the profiler process:** `top` (Linux, macOS) or Task Manager (Windows). The profiler processes data on one core. "Fully used" means about 100 % in `top`, or 100 % divided by the number of cores in Task Manager (e.g. about 12 % on 8 cores).
-2. **Network latency:** time `/metadata` a few times. It needs no database work, so it shows the pure network path.
+2. **Network latency:** time `/metadata` a few times. It needs no database work, so it shows the network path alone.
    ```bash
    curl -s -o /dev/null -w "%{time_total}\n" https://fhir.example-diz.de/fhir/metadata
    ```
 
 | What you see | Bottleneck | What helps |
 |---|---|---|
-| One core of the profiler fully used | Profiler machine | `orjson`; a machine with faster cores (speed per core counts, not the number of cores); `--skip-types` for types that are not needed (e.g. `Binary`). More workers or larger pages do not help. |
-| `/metadata` takes more than about 0.1 s or varies by seconds | Network or proxy | `NO_PROXY` for the FHIR host; run the profiler in the same network segment as the server |
-| Neither: CPU low, `/metadata` fast | FHIR server | Keep page size 5000 (fewer, cheaper requests); do not add workers, they only add load. Ask the DIZ whether the server is shared with other systems and whether the run can start at night or on the weekend. |
+| One core of the profiler fully used | Profiler machine | `orjson`; a machine with faster cores (speed per core counts, not the number of cores). More workers or larger pages do not help. |
+| `/metadata` regularly takes more than about 0.1 s or varies by seconds | Network or proxy | `NO_PROXY` for the FHIR host; run the profiler in the same network segment as the server |
+| Neither: CPU low, `/metadata` fast | FHIR server | Keep page size 5000 (fewer, cheaper requests); do not add workers, they only add load. Run at a time when the server is not busy otherwise. |
 
 The throughput (patients per second) printed every 500 patients lets you estimate the full run: patients on the server ÷ patients per second.
 
 **During the run**
 
 - **Watch `99_errors.txt` early on.** Timeouts on large patients mean the patient is skipped. If they appear, raise `--timeout` or lower `--page-size`. Many `429` or `503` errors mean the server is overloaded: lower `--workers` or set `--request-delay`.
-- With several workers, patients finish in a different order. All counts and statistics are independent of that order. Only the top values of fields with more than 10,000 distinct values (frozen when the field switches to HyperLogLog) can differ between two runs.
+- **After the run**, send the complete output folder, including `00_run_summary.txt` and `99_errors.txt`.
 
 ---
 
