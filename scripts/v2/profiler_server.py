@@ -2578,6 +2578,7 @@ def write_run_summary(
     lines.append(f"Page size:           {config.page_size}")
     lines.append(f"Max retries:         {config.max_retries}")
     lines.append(f"Request delay:       {config.request_delay}s")
+    lines.append(f"Workers:             {config.workers}")
     lines.append(f"Relational analysis: {'enabled' if config.analyze_relations else 'disabled'}")
     lines.append(f"Skip types:          {', '.join(sorted(config.skip_types)) or '(none)'}")
     lines.append(f"Dedup types:         {', '.join(sorted(config.dedup_types)) or '(none)'}")
