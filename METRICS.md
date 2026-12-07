@@ -1,6 +1,6 @@
 # Output Metrics Reference
 
-This document explains every metric produced by the profiler scripts (`scripts/v2/profiler_server.py` and `scripts/v2/profiler_file.py`; the sections at the end describe what the per-group output adds). Use it as a companion when reading the CSV output files.
+This document explains every metric produced by the profiler scripts (`scripts/v2/profiler_server.py` and `scripts/v2/profiler_file.py`; the sections at the end describe what v2 adds compared to v1). Use it as a companion when reading the CSV output files.
 
 ---
 
@@ -61,7 +61,7 @@ The most detailed output. Contains value statistics for every observed field pat
 | `numeric_max` | Maximum numeric value |
 | `numeric_mean` | Mean of all numeric values |
 | `numeric_stdev` | Standard deviation of numeric values |
-| `top_values` | Up to 20 most frequent values with occurrence counts, as JSON. Equal counts are sorted by value (v2.3) |
+| `top_values` | Up to 20 most frequent values with occurrence counts, as JSON. Equal counts are sorted by value (v2) |
 
 ---
 
@@ -101,7 +101,7 @@ Checks whether resources are properly linked to patients and encounters.
 
 ---
 
-## v2: outputs per group (`scripts/v2/`, output format 4)
+## v2: outputs per group
 
 Observation, Procedure and others are used for very different things, so v2 profiles each resource type
 additionally per group. The group comes from one fixed field per resource type (`GROUPING` section of the profilers): `category`
@@ -125,7 +125,7 @@ not split. The group values are found during the scan, nothing has to be configu
 
 ---
 
-## v2.1: structure overviews (`STRUCTURE OVERVIEWS` section of the profilers, output format 5)
+## v2: structure overviews
 
 Three small tables that are filled during the normal scan (no extra pass over the data).
 
@@ -142,7 +142,7 @@ Three small tables that are filled during the normal scan (no extra pass over th
 
 ---
 
-## v2.2: no top values for direct patient identifiers (output format 6)
+## v2: no top values for direct patient identifiers
 
 For fields that directly identify a patient, no top values are collected. The `top_values` column holds the note
 `[nicht erfasst: direkter Patientenbezug]` instead. Counts, `unique_count` and all other columns are unchanged.
@@ -157,12 +157,11 @@ Not affected: resource ids of other types, other references (e.g. to Encounter o
 
 ---
 
-## v2.3: order-independent top values (output format 6 unchanged)
+## v2: order-independent top values
 
-Values with equal counts are sorted by value in `top_values`, `detected_python_types` and `detected_fhir_type`.
-Before, ties kept the order in which the values first appeared, so runs with several workers (`--workers`) could list
-different values at the top-20 cutoff. Counts, rates and all other columns are unchanged. Still order-dependent: the
-top values of fields that switch to HyperLogLog, because they are frozen at the switch.
+Values with equal counts are sorted by value in `top_values`, `detected_python_types` and `detected_fhir_type`, so runs with
+several workers (`--workers`) list the same values at the top-20 cutoff. Still order-dependent: the top values of fields
+that switch to HyperLogLog, because they are frozen at the switch.
 
 ---
 
