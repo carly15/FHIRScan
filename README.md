@@ -62,6 +62,7 @@ If any of the above matters for your analysis, export the data first and use `pr
 - **Structure overviews (v2.1)** — profile coverage per patient and encounter, encounter structure (class, type, `partOf`), and structure patterns of the medication resources
 - **No top values for direct patient identifiers (v2.2)** — `Patient.id` and the patient link of every resource are counted but their values are never listed
 - **Order-independent top values (v2.3)** — values with equal counts are sorted by value, so runs with 1 or 4 workers give the same output; server mode also gets `--timeout`, page size 5000 by default and credentials from environment variables
+- **Robust file scanning (v2.4, `profiler_file.py`)** — malformed resources are skipped and logged instead of ending their file, Bundles inside Bundles are unpacked, partial results are exported on abort
 - **FHIR R4B type detection** — two-layer strategy: structural dict fingerprinting + normative field-name lookup
 - **Numeric statistics** — min, max, mean, and standard deviation for every integer and float field (Welford's online algorithm — no values stored)
 - **HyperLogLog cardinality estimation** — memory-efficient unique-value counting; switches automatically at a configurable threshold
@@ -116,6 +117,12 @@ python profiler_file.py /data/fhir ./output --skip-types Binary --run-name basel
 | `--no-inline-extensions` | Don't flatten extension URLs into paths | off |
 | `--run-name NAME` | Custom output subfolder name instead of timestamp | timestamp |
 | `--quiet` | Suppress progress output | off |
+
+All `.json`, `.ndjson` and `.jsonl` files in the input folder and its subfolders are read: single resources, Bundles (also Bundles inside Bundles), JSON arrays and NDJSON (e.g. from a FHIR bulk export). Progress is printed every 1,000,000 resources.
+
+- **Prefer NDJSON for large exports.** NDJSON is read line by line. A `.json` file is loaded into RAM as a whole, which needs several times its size; files over 1 GB are flagged in `99_errors.txt`.
+- **Malformed data does not stop the run.** Invalid files, lines and single resources are skipped and listed in `99_errors.txt` as they occur. If a run is aborted (Ctrl+C, SIGTERM), the partial results are still exported and `00_run_summary.txt` is marked `ABORTED`.
+- **RAM grows with the number of resources**, because the IDs of all resources are kept for the reference integrity check. `--no-relations` turns this off, but also the relational outputs (cardinalities, reference integrity, temporal and structural analysis).
 
 ---
 

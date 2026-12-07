@@ -12,6 +12,9 @@ v2.1: + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patte
 v2.2: no top values for fields that directly identify a patient (note in the top_values column).
 v2.3: values with equal counts are listed sorted by value, so the output does not depend on the order of
       the data.
+v2.4: a malformed resource is skipped and logged instead of ending its file; errors are written as they
+      happen; Ctrl+C exports partial results; progress every 1,000,000 resources; constant memory for
+      structure statistics; Bundles inside Bundles are unpacked.
 
 Analysiert FHIR-Datensatze (HL7 FHIR R4B) im JSON- und NDJSON-Format und erstellt
 ein umfassendes statistisches Profil über alle enthaltenen Ressourcen und Felder.
@@ -88,6 +91,8 @@ import hashlib
 import heapq
 import argparse
 import re
+import signal
+import traceback
 from pathlib import Path
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -112,7 +117,8 @@ _BERLIN_TZ = ZoneInfo('Europe/Berlin')
 # Format 6 (v2.2): no top values for fields that directly identify a patient (see PATIENT_ID_PATH);
 #                 their top_values column holds a note instead. Counts and distinct counts are unchanged.
 # v2.3 keeps format 6: values with equal counts are sorted by value (top_values, detected types).
-FHIRSCAN_VERSION = "2.3"
+# v2.4 keeps format 6: robustness, memory and progress only; results are unchanged.
+FHIRSCAN_VERSION = "2.4"
 OUTPUT_FORMAT = 6
 
 
@@ -567,6 +573,44 @@ def _format_ram(mb: Optional[float]) -> str:
     return f"{mb:.0f} MB" if mb is not None else "n/a"
 
 
+# A .json file is parsed as a whole (NDJSON line by line); above this size the run summary warns about RAM
+LARGE_JSON_BYTES = 1024 ** 3
+
+
+class ErrorLog:
+    """Collects errors and appends each one to the error file as it happens.
+
+    Writing immediately means 99_errors.txt survives even if the process is killed
+    (e.g. by the OOM killer) before the final export. Only the first few errors are
+    kept in memory (for the run summary), so a flood of errors cannot exhaust RAM.
+    """
+
+    def __init__(self, path: Optional[Path] = None, keep_in_memory: int = 20):
+        self.path = path
+        self.count = 0
+        self.first: List[str] = []
+        self._keep = keep_in_memory
+        self._fh = None
+
+    def append(self, message: str) -> None:
+        self.count += 1
+        if len(self.first) < self._keep:
+            self.first.append(message)
+        if self.path is not None:
+            if self._fh is None:  # create the file lazily: only written if errors occur
+                self._fh = open(self.path, 'w', encoding='utf-8')
+            self._fh.write(message + '\n')
+            self._fh.flush()
+
+    def __len__(self) -> int:
+        return self.count
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+
 # =============================================================================
 # FHIR R4B TYPE DETECTION
 # =============================================================================
@@ -919,7 +963,7 @@ def parse_fhir_reference(reference: str) -> Tuple[Optional[str], Optional[str]]:
     - "urn:uuid:abc-def"
     - "https://example.org/fhir/Patient/123"
     """
-    if not reference:
+    if not reference or not isinstance(reference, str):   # malformed data, e.g. a number
         return None, None
 
     # Handle relative references: "Patient/123"
@@ -1279,6 +1323,22 @@ class CardinalityStats:
         }
 
 
+def _histogram_median(hist: Counter) -> float:
+    """Median of a {value: frequency} histogram; same result as statistics.median on the expanded data."""
+    n = sum(hist.values())
+    lo_idx, hi_idx = (n - 1) // 2, n // 2
+    lo = hi = None
+    seen = 0
+    for value in sorted(hist):
+        seen += hist[value]
+        if lo is None and seen > lo_idx:
+            lo = value
+        if seen > hi_idx:
+            hi = value
+            break
+    return lo if n % 2 else (lo + hi) / 2
+
+
 @dataclass
 class RelationalAnalyzer:
     """Analyzes relationships between FHIR resources."""
@@ -1321,10 +1381,20 @@ class RelationalAnalyzer:
     # Resources per calendar year {resource_type: Counter({year: n})} — appended to 06 as year_counts_by_type
     _temporal_years: Dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
 
-    # Maximum nesting depth per resource (array.array for compact int storage)
-    max_depths: Dict[str, Any] = field(default_factory=lambda: defaultdict(lambda: array.array('I')))
-    # Sizes of every array encountered, keyed by resource type
-    array_sizes: Dict[str, Any] = field(default_factory=lambda: defaultdict(lambda: array.array('I')))
+    # Maximum nesting depth per resource, as a histogram {resource_type: Counter({depth: n_resources})}.
+    # Depth is capped at 50, so this stays tiny regardless of resource count and still gives an exact median.
+    max_depths: Dict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
+    # Array sizes as running aggregates {key: [count, min, max, total]}: constant memory per resource type
+    array_sizes: Dict[str, list] = field(default_factory=lambda: defaultdict(lambda: [0, None, None, 0]))
+
+    def add_array_size(self, key: str, size: int) -> None:
+        slot = self.array_sizes[key]
+        slot[0] += 1
+        if slot[1] is None or size < slot[1]:
+            slot[1] = size
+        if slot[2] is None or size > slot[2]:
+            slot[2] = size
+        slot[3] += size
 
     # Counts for patient/encounter linkage quality metrics
     resources_with_patient_ref: Dict[str, int] = field(default_factory=Counter)
@@ -1486,24 +1556,25 @@ class RelationalAnalyzer:
     def compute_structural_stats(self) -> Dict[str, Any]:
         """Compute structural depth statistics."""
         depth_stats = {}
-        for rt, depths in self.max_depths.items():
-            if depths:
+        for rt, hist in self.max_depths.items():
+            n = sum(hist.values())
+            if n:
                 depth_stats[rt] = {
-                    'min_depth': min(depths),
-                    'max_depth': max(depths),
-                    'mean_depth': round(statistics.mean(depths), 2),
-                    'median_depth': statistics.median(depths)
+                    'min_depth': min(hist),
+                    'max_depth': max(hist),
+                    'mean_depth': round(sum(d * c for d, c in hist.items()) / n, 2),
+                    'median_depth': _histogram_median(hist)
                 }
 
         array_stats = {}
-        for key, sizes in self.array_sizes.items():
-            if sizes:
+        for key, (count, min_size, max_size, total) in self.array_sizes.items():
+            if count:
                 array_stats[key] = {
-                    'count': len(sizes),
-                    'min_size': min(sizes),
-                    'max_size': max(sizes),
-                    'mean_size': round(statistics.mean(sizes), 2),
-                    'total_elements': sum(sizes)
+                    'count': count,
+                    'min_size': min_size,
+                    'max_size': max_size,
+                    'mean_size': round(total / count, 2),
+                    'total_elements': total
                 }
 
         return {
@@ -1594,15 +1665,20 @@ def scan_directory(
 
 def extract_resources_from_bundle(
         bundle: Dict[str, Any],
-        urn_map: Optional[Dict[str, Tuple[str, str]]] = None
+        urn_map: Optional[Dict[str, Tuple[str, str]]] = None,
+        nested: bool = False
 ) -> Generator[Dict[str, Any], None, None]:
-    """Extract resources from a FHIR Bundle. Fills `urn_map` (fullUrl → (type, id)) for this bundle."""
+    """Extract resources from a FHIR Bundle. Fills `urn_map` (fullUrl → (type, id)) for this bundle.
+
+    Bundles inside a Bundle (e.g. a collection of document Bundles) are unpacked as well; their
+    fullUrls are added to the map of the outer Bundle."""
     resource_type = bundle.get('resourceType')
 
     if resource_type == 'Bundle':
-        entries = bundle.get('entry', [])
+        entries = [e for e in (bundle.get('entry') or []) if isinstance(e, dict)]
         if urn_map is not None:
-            urn_map.clear()
+            if not nested:
+                urn_map.clear()
             for entry in entries:
                 res = entry.get('resource')
                 if entry.get('fullUrl') and isinstance(res, dict) and res.get('id'):
@@ -1610,7 +1686,10 @@ def extract_resources_from_bundle(
         for entry in entries:
             resource = entry.get('resource')
             if resource and isinstance(resource, dict):
-                yield resource
+                if resource.get('resourceType') == 'Bundle':
+                    yield from extract_resources_from_bundle(resource, urn_map, nested=True)
+                else:
+                    yield resource
     elif resource_type:
         yield bundle
 
@@ -1625,6 +1704,9 @@ def extract_resources_from_file(
         for obj in safe_json_load(file_path, errors):
             if not isinstance(obj, dict):
                 errors.append(f"Non-object JSON element in {file_path}")
+                continue
+            if not obj.get('resourceType'):
+                errors.append(f"JSON object without resourceType in {file_path} (not FHIR?)")
                 continue
             yield from extract_resources_from_bundle(obj, urn_map)
     except Exception as e:
@@ -1697,14 +1779,14 @@ def traverse_resource(
 class Aggregator:
     """Main aggregation engine."""
 
-    def __init__(self, config: ProfilerConfig):
+    def __init__(self, config: ProfilerConfig, errors: Optional[ErrorLog] = None):
         self.config = config
         # {resource_type: {group: statistics}}; unsplit types have the single group ''
         self.groups: Dict[str, Dict[str, ResourceTypeStatistics]] = {}
         self.multi_group: Counter = Counter()   # resources with several groups (counted in the first)
         self.files_processed: int = 0
         self.total_resources: int = 0
-        self.errors: List[str] = []
+        self.errors: ErrorLog = errors if errors is not None else ErrorLog()
         self.relational = RelationalAnalyzer()
         # known_ids (inside relational) is reused for dedup — no separate seen_resource_ids needed
         self.dedup_counts: Counter = Counter()  # per-type count of skipped duplicates
@@ -1784,6 +1866,8 @@ class Aggregator:
 
             # Extract the bare field name from the path for FHIR type detection.
             # e.g. 'Patient.name[]' → 'name', 'Observation.valueQuantity' → 'valueQuantity'
+            # Every value is checked: a sample of the first values gave wrong types when the data changes
+            # later in the run (e.g. valueQuantity.value: integers first, decimals overall).
             field_name = path.rstrip('[]').rsplit('.', 1)[-1]
 
             if python_type not in ('array', 'object'):
@@ -1806,7 +1890,7 @@ class Aggregator:
             resource_max_depth = max(resource_max_depth, depth)
 
             if python_type == 'array':
-                self.relational.array_sizes[f"{resource_type}_arrays"].append(len(value))
+                self.relational.add_array_size(f"{resource_type}_arrays", len(value))
 
             elif python_type == 'object' and 'reference' in value:
                 ref_value = value['reference']
@@ -1829,7 +1913,7 @@ class Aggregator:
         # ── post-traversal relational updates ─────────────────────────────────
         if analyze:
             self.relational.extract_temporal(resource)
-            self.relational.max_depths[resource_type].append(resource_max_depth)
+            self.relational.max_depths[resource_type][resource_max_depth] += 1
 
             for key in rel_keys:
                 if local_patient_ref:
@@ -2336,10 +2420,11 @@ def write_run_summary(
         relational: RelationalAnalyzer,
         dedup_counts: Counter,
         peak_mb: Optional[float],
-        all_errors: List[str],
+        errors: ErrorLog,
         output_files: dict,
         group_results: Optional[Dict[str, Dict[str, ResourceTypeStatistics]]] = None,
         multi_group: Optional[Counter] = None,
+        abort_reason: Optional[str] = None,
 ) -> Path:
     """Write a human-readable run summary to 00_run_summary.txt."""
     output_file = output_dir / "00_run_summary.txt"
@@ -2358,6 +2443,10 @@ def write_run_summary(
     lines.append("=" * 40)
     lines.append(f"Run name:  {run_name}")
     lines.append(f"Version:   {FHIRSCAN_VERSION} (output format {OUTPUT_FORMAT})")
+    if abort_reason:
+        lines.append(f"Status:    ABORTED — partial results only ({abort_reason})")
+    else:
+        lines.append("Status:    complete")
     lines.append(f"Started:   {run_start.strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"Finished:  {run_end.strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"Elapsed:   {_format_elapsed(elapsed)}")
@@ -2408,13 +2497,13 @@ def write_run_summary(
                 lines.append(f"  ({multi_group[rt]:,} resources with several groups, counted in the first)")
 
     _section("ERRORS")
-    lines.append(f"Total: {len(all_errors)}")
-    if all_errors:
+    lines.append(f"Total: {errors.count}")
+    if errors.first:
         lines.append("")
-        for err in all_errors[:20]:
+        for err in errors.first:
             lines.append(f"  {err}")
-        if len(all_errors) > 20:
-            lines.append(f"  ... and {len(all_errors) - 20} more (see 99_errors.txt)")
+        if errors.count > len(errors.first):
+            lines.append(f"  ... and {errors.count - len(errors.first)} more (see 99_errors.txt)")
 
     _section("OUTPUT FILES")
     for _, path in sorted(output_files.items()):
@@ -2430,6 +2519,10 @@ def write_run_summary(
 # =============================================================================
 # MAIN PROFILER
 # =============================================================================
+
+def _raise_keyboard_interrupt(signum, frame):
+    raise KeyboardInterrupt
+
 
 def run_profiler(config: ProfilerConfig) -> dict:
     """Run the FHIR dataset profiler with relational analysis."""
@@ -2459,28 +2552,66 @@ def run_profiler(config: ProfilerConfig) -> dict:
         print(f"No {'/'.join(config.file_suffixes)} files found in {config.input_dir}")
         return {'error': 'No files found'}
 
-    # Initialize aggregator
-    aggregator = Aggregator(config)
+    # Errors are appended to 99_errors.txt as they happen, so the file survives a crash or kill
+    errors = ErrorLog(timestamped_output_dir / "99_errors.txt")
+    for err in scan_result.scan_errors:
+        errors.append(err)
+    aggregator = Aggregator(config, errors=errors)
 
-    # Process files
-    if verbose:
-        print(f"\nProcessing {len(scan_result.files)} files...")
-
-    extraction_errors = []
     total_files = len(scan_result.files)
+    if verbose:
+        print(f"\nProcessing {total_files:,} files...")
 
-    for idx, file_path in enumerate(scan_result.files, 1):
-        try:
-            for resource in extract_resources_from_file(file_path, extraction_errors, aggregator.relational.urn_map):
-                aggregator.process_resource(resource)
-            aggregator.mark_file_processed()
+    def _progress(files_done: int) -> None:
+        """Print progress; called every 1,000,000 resources, so huge NDJSON files also show progress."""
+        if verbose:
+            elapsed_so_far = time.time() - start_time
+            rate = aggregator.total_resources / elapsed_so_far if elapsed_so_far > 0 else 0
+            print(f"  [{files_done:,}/{total_files:,} files] "
+                  f"Resources: {aggregator.total_resources:,} | {rate:,.0f} res/s | "
+                  f"Peak RAM: {_format_ram(_get_peak_ram_mb())}")
 
-            if verbose and (idx % 50 == 0 or idx == total_files):
-                summary = aggregator.get_summary()
-                print(f"  [{idx}/{total_files}] Resources: {summary['total_resources']:,}")
+    # Turn SIGTERM (e.g. `kill`, job scheduler) into KeyboardInterrupt so that partial results are still
+    # exported. SIGKILL / the OOM killer cannot be caught.
+    previous_sigterm = None
+    try:
+        previous_sigterm = signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    except (ValueError, AttributeError, OSError):
+        pass  # not in the main thread or platform without SIGTERM
 
-        except Exception as e:
-            extraction_errors.append(f"Fatal error processing {file_path}: {e}")
+    abort_reason: Optional[str] = None
+    try:
+        for idx, file_path in enumerate(scan_result.files, 1):
+            try:
+                size = file_path.stat().st_size
+                if file_path.suffix.lower() == '.json' and size > LARGE_JSON_BYTES:
+                    msg = (f"Warning: {file_path} has {size / 1024 ** 3:.1f} GB and is loaded into RAM as a whole "
+                           f"(several times its size); NDJSON files are read line by line")
+                    errors.append(msg)
+                    if verbose:
+                        print(f"  {msg}")
+                urn_map = aggregator.relational.urn_map
+                for n, resource in enumerate(extract_resources_from_file(file_path, errors, urn_map), 1):
+                    try:
+                        aggregator.process_resource(resource)
+                    except Exception as e:
+                        # One malformed resource must not cost the rest of the file
+                        errors.append(f"Skipped resource {n} ({resource.get('resourceType')}/{resource.get('id')}) "
+                                      f"in {file_path}: {type(e).__name__}: {e}")
+                    if n % 1_000_000 == 0:
+                        _progress(idx - 1)
+                aggregator.mark_file_processed()
+            except Exception as e:
+                errors.append(f"Error processing {file_path}: {type(e).__name__}: {e}")
+    except KeyboardInterrupt:
+        abort_reason = "interrupted (Ctrl+C or SIGTERM)"
+    finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+
+    _progress(aggregator.files_processed)
+    if abort_reason:
+        errors.append(f"Run aborted after {aggregator.files_processed:,} of {total_files:,} files: {abort_reason}")
 
     peak_mb = _get_peak_ram_mb()
 
@@ -2492,13 +2623,17 @@ def run_profiler(config: ProfilerConfig) -> dict:
 
     if verbose:
         print(f"\n" + "-" * 50)
-        print("Processing Complete!")
+        if abort_reason:
+            print(f"Processing ABORTED — {abort_reason}")
+            print("  Exporting partial results...")
+        else:
+            print("Processing Complete!")
         print(f"  Files processed:  {summary['files_processed']:,}")
         print(f"  Total resources:  {summary['total_resources']:,}")
         print(f"  Resource types:   {len(summary['resource_types'])}")
         print(f"  Unique patients:  {len(relational.known_ids.get('Patient', set())):,}")
         print(f"  Unique encounters:{len(relational.known_ids.get('Encounter', set())):,}")
-        print(f"  Peak RAM:           {_format_ram(peak_mb)}")
+        print(f"  Peak RAM:         {_format_ram(peak_mb)}")
         print("-" * 50)
 
     # Export all results
@@ -2506,19 +2641,19 @@ def run_profiler(config: ProfilerConfig) -> dict:
         print(f"\nExporting results to: {timestamped_output_dir}")
 
     group_results = aggregator.get_group_results()
-    output_files = export_all_results(results, relational, dedup_counts, timestamped_output_dir, verbose,
-                                      group_results=group_results, structure=aggregator.structure)
+    try:
+        output_files = export_all_results(results, relational, dedup_counts, timestamped_output_dir, verbose,
+                                          group_results=group_results, structure=aggregator.structure)
+    except Exception as e:
+        output_files = {}
+        errors.append(f"Export failed: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+        print(f"  Error: export failed — {e}")
 
-    # Write errors
-    all_errors = aggregator.errors + extraction_errors + scan_result.scan_errors
-    if all_errors:
-        error_file = timestamped_output_dir / "99_errors.txt"
-        with open(error_file, 'w', encoding='utf-8') as f:
-            for error in all_errors:
-                f.write(f"{error}\n")
-        output_files['_errors'] = error_file
+    errors.close()
+    if errors.count:
+        output_files['_errors'] = errors.path
         if verbose:
-            print(f"\n{len(all_errors)} errors/warnings, e.g. invalid files, written to: {error_file}")
+            print(f"\n{errors.count:,} errors/warnings, e.g. invalid files, written to: {errors.path}")
 
     elapsed = time.time() - start_time
 
@@ -2533,10 +2668,11 @@ def run_profiler(config: ProfilerConfig) -> dict:
         relational=relational,
         dedup_counts=dedup_counts,
         peak_mb=peak_mb,
-        all_errors=all_errors,
+        errors=errors,
         output_files=output_files,
         group_results=group_results,
         multi_group=aggregator.multi_group,
+        abort_reason=abort_reason,
     )
     output_files['_run_summary'] = summary_file
 
@@ -2546,7 +2682,7 @@ def run_profiler(config: ProfilerConfig) -> dict:
         for name, path in sorted(output_files.items()):
             print(f"  {path.name}")
 
-    return {
+    outcome = {
         'files_processed': summary['files_processed'],
         'total_resources': summary['total_resources'],
         'resource_types': summary['resource_types'],
@@ -2555,8 +2691,11 @@ def run_profiler(config: ProfilerConfig) -> dict:
         'peak_ram_mb': round(peak_mb, 1) if peak_mb is not None else None,
         'output_files': output_files,
         'elapsed_seconds': elapsed,
-        'error_count': len(all_errors)
+        'error_count': errors.count
     }
+    if abort_reason:
+        outcome['error'] = f"Run aborted: {abort_reason}"
+    return outcome
 
 
 # =============================================================================
