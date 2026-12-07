@@ -62,7 +62,7 @@ If any of the above matters for your analysis, export the data first and use `pr
 - **Structure overviews (v2.1)** — profile coverage per patient and encounter, encounter structure (class, type, `partOf`), and structure patterns of the medication resources
 - **No top values for direct patient identifiers (v2.2)** — `Patient.id` and the patient link of every resource are counted but their values are never listed
 - **Order-independent top values (v2.3)** — values with equal counts are sorted by value, so runs with 1 or 4 workers give the same output; server mode also gets `--timeout`, page size 5000 by default and credentials from environment variables
-- **Robust file scanning (v2.4, `profiler_file.py`)** — malformed resources are skipped and logged instead of ending their file, Bundles inside Bundles are unpacked, partial results are exported on abort
+- **Robust file scanning (`profiler_file.py`)** — malformed resources are skipped and logged instead of ending their file, Bundles inside Bundles are unpacked, partial results are exported on abort
 - **FHIR R4B type detection** — two-layer strategy: structural dict fingerprinting + normative field-name lookup
 - **Numeric statistics** — min, max, mean, and standard deviation for every integer and float field (Welford's online algorithm — no values stored)
 - **HyperLogLog cardinality estimation** — memory-efficient unique-value counting; switches automatically at a configurable threshold

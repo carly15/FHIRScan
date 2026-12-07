@@ -11,10 +11,9 @@ its groups), plus *_by_<field>_fields.csv, 03_cardinality_by_group.csv and 04_da
 v2.1: + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
 v2.2: no top values for fields that directly identify a patient (note in the top_values column).
 v2.3: values with equal counts are listed sorted by value, so the output does not depend on the order of
-      the data.
-v2.4: a malformed resource is skipped and logged instead of ending its file; errors are written as they
-      happen; Ctrl+C exports partial results; progress every 1,000,000 resources; constant memory for
-      structure statistics; Bundles inside Bundles are unpacked.
+      the data. A malformed resource is skipped and logged instead of ending its file; errors are written
+      as they happen; Ctrl+C exports partial results; progress every 1,000,000 resources; constant memory
+      for structure statistics; Bundles inside Bundles are unpacked.
 
 Analysiert FHIR-Datensatze (HL7 FHIR R4B) im JSON- und NDJSON-Format und erstellt
 ein umfassendes statistisches Profil über alle enthaltenen Ressourcen und Felder.
@@ -116,9 +115,9 @@ _BERLIN_TZ = ZoneInfo('Europe/Berlin')
 # Format 5 (v2.1): + 08_profile_coverage.csv, 09_encounter_structure.csv, 10_medication_patterns.csv.
 # Format 6 (v2.2): no top values for fields that directly identify a patient (see PATIENT_ID_PATH);
 #                 their top_values column holds a note instead. Counts and distinct counts are unchanged.
-# v2.3 keeps format 6: values with equal counts are sorted by value (top_values, detected types).
-# v2.4 keeps format 6: robustness, memory and progress only; results are unchanged.
-FHIRSCAN_VERSION = "2.4"
+# v2.3 keeps format 6: values with equal counts are sorted by value (top_values, detected types);
+# robustness, memory and progress changes do not alter the results.
+FHIRSCAN_VERSION = "2.3"
 OUTPUT_FORMAT = 6
 
 
