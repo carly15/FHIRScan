@@ -112,6 +112,8 @@ python profiler_file.py /data/fhir ./output --skip-types Binary --run-name basel
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--top-n N` | Most frequent values to track per field | 20 |
+| `--top-min-count N` | List a top value only if it occurs at least N times (e.g. 20); counts and distinct counts are unchanged | 1 (all) |
+| `--round-timestamps` | Round timestamps to the minute before counting (values, and earliest/latest in `06_temporal_analysis.txt`); distinct counts stay exact | off |
 | `--skip-types TYPES` | Comma-separated resource types to exclude (e.g. `Binary,DocumentReference`) | none |
 | `--no-relations` | Skip relational analysis | off |
 | `--no-inline-extensions` | Don't flatten extension URLs into paths | off |
@@ -171,6 +173,8 @@ python profiler_server.py http://localhost:8080/fhir ./output --skip-types Binar
 | `--page-size N` | Resources per page for pagination; servers may cap it lower (then nothing breaks, it is just slower) | 5000 |
 | `--timeout SEC` | Seconds to wait for one page before retrying; raise it if large patients time out | 120 |
 | `--top-n N` | Most frequent values to track per field | 20 |
+| `--top-min-count N` | List a top value only if it occurs at least N times (e.g. 20); counts and distinct counts are unchanged | 1 (all) |
+| `--round-timestamps` | Round timestamps to the minute before counting (values, and earliest/latest in `06_temporal_analysis.txt`); distinct counts stay exact | off |
 | `--skip-types TYPES` | Comma-separated resource types to exclude (e.g. `Binary`) | none |
 | `--dedup-types TYPES` | Resource types that may appear in multiple patient bundles and need deduplication | `Medication,Location` |
 | `--integrity-types TYPES` | Resource types tracked for reference integrity checks but not deduplicated (common reference targets) | `Patient,Encounter,Practitioner,…` |

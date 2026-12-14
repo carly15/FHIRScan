@@ -39,6 +39,8 @@ Verwendung
 Optionen
 --------
     --top-n N             Anzahl der häufigsten Werte je Feld (Standard: 20)
+    --top-min-count N     Wert nur ausgeben, wenn er mindestens N-mal vorkommt (Standard: 1 = alle)
+    --round-timestamps    Zeitstempel vor dem Zählen auf die Minute runden (auch earliest/latest in 06)
     --skip-types TYPEN    Kommagetrennte Ressourcentypen ausschließen (z. B. Binary)
     --dedup-types TYPEN   Ressourcentypen, die bei mehrfachem Vorkommen nur einmal zählen
                           (Standard: Medication,Location,Organization,Practitioner,
@@ -453,6 +455,8 @@ class ProfilerConfig:
     input_dir: Path
     output_dir: Path
     top_values_limit: int = 20
+    top_min_count: int = 1               # list a top value only if it occurs at least this often (1 = all)
+    round_timestamps: bool = False       # round timestamps to the minute (values, earliest/latest in 06)
     max_value_length: int = 200
     hll_precision: int = 14
     hll_threshold: int = 10000
@@ -613,6 +617,7 @@ class ErrorLog:
 # Compiled regex patterns for narrowing JSON string values to FHIR primitives
 _RE_INSTANT  = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$')
 _RE_DATETIME = re.compile(r'^\d{4}(?:-\d{2}(?:-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?)?)?$')
+_RE_SECONDS  = re.compile(r'(T\d{2}:\d{2}):\d{2}(?:\.\d+)?')
 _RE_DATE     = re.compile(r'^\d{4}(?:-\d{2}(?:-\d{2})?)?$')
 _RE_TIME     = re.compile(r'^\d{2}:\d{2}:\d{2}(?:\.\d+)?$')
 _RE_OID      = re.compile(r'^urn:oid:[\d.]+$')
@@ -978,6 +983,11 @@ def parse_fhir_reference(reference: str) -> Tuple[Optional[str], Optional[str]]:
     return None, reference
 
 
+def round_to_minute(s: str) -> str:
+    """Set seconds and fractions of a time-of-day timestamp to :00 (still a valid FHIR dateTime); other values stay."""
+    return _RE_SECONDS.sub(r'\1:00', s) if 'T' in s and _RE_DATETIME.fullmatch(s) else s
+
+
 def parse_fhir_datetime(value: str) -> Optional[datetime]:
     """Parse a FHIR datetime string and return it normalized to Europe/Berlin.
 
@@ -1110,6 +1120,8 @@ class FieldStatistics:
     hll_precision: int = 14
     hll_threshold: int = 10000
     top_n: int = 20
+    top_min_count: int = 1
+    round_timestamps: bool = False
     max_value_length: int = 200
     fhir_types: Counter = field(default_factory=Counter)  # detected FHIR complex type(s) when field is an object
     suppress_top: bool = False      # direct patient identifier: values are counted but never listed
@@ -1146,7 +1158,8 @@ class FieldStatistics:
             self.hll.add(str_value)
         else:
             if not self.suppress_top:
-                self.value_counter[str_value] += 1  # only while cardinality is below threshold
+                # only while cardinality is below threshold; rounding affects the listed values, not the distinct count
+                self.value_counter[round_to_minute(str_value) if self.round_timestamps else str_value] += 1
             assert self.exact_values is not None  # exact_values is cleared only when hll is set
             self.exact_values.add(str_value)
             # Once distinct values exceed the threshold, switch to approximate counting
@@ -1181,9 +1194,10 @@ class FieldStatistics:
     def top_values(self) -> List[tuple]:
         if self.suppress_top:
             return []
-        if self.hll is not None:
-            return self._hll_sample or []
-        return top_items(self.value_counter, self.top_n)
+        # After the HLL switch the sample holds counts from the switch time, which can only be too low: the
+        # filter then drops too much, never too little.
+        top = (self._hll_sample or []) if self.hll is not None else top_items(self.value_counter, self.top_n)
+        return [(v, c) for v, c in top if c >= self.top_min_count]
 
     @property
     def detected_python_types(self) -> List[str]:
@@ -1222,6 +1236,8 @@ class ResourceTypeStatistics:
     hll_precision: int = 14
     hll_threshold: int = 10000
     top_n: int = 20
+    top_min_count: int = 1
+    round_timestamps: bool = False
     max_value_length: int = 200
 
     def get_or_create_field(self, path: str) -> FieldStatistics:
@@ -1231,6 +1247,8 @@ class ResourceTypeStatistics:
                 hll_precision=self.hll_precision,
                 hll_threshold=self.hll_threshold,
                 top_n=self.top_n,
+                top_min_count=self.top_min_count,
+                round_timestamps=self.round_timestamps,
                 max_value_length=self.max_value_length,
                 suppress_top=bool(PATIENT_ID_PATH.match(path))
             )
@@ -1336,6 +1354,7 @@ class RelationalAnalyzer:
 
     # All resource IDs seen; used for deduplication and reference integrity checks
     known_ids: Dict[str, Set[str]] = field(default_factory=lambda: defaultdict(set))
+    round_timestamps: bool = False   # earliest/latest in the temporal analysis to the minute
 
     # Reference integrity: pre-aggregated during traversal
     # key = "SourceType.ref_path -> target_type"
@@ -1511,6 +1530,9 @@ class RelationalAnalyzer:
             'orphan_examples': orphan_refs[:20]
         }
 
+    def _minute(self, d: datetime) -> datetime:
+        return d.replace(second=0, microsecond=0) if self.round_timestamps else d
+
     def compute_temporal_stats(self) -> Dict[str, Any]:
         """Compute temporal statistics from pre-aggregated per-patient and per-type data."""
         patient_spans = []
@@ -1524,8 +1546,8 @@ class RelationalAnalyzer:
             if min_d and max_d and cnt > 0:
                 type_ranges[rt] = {
                     'count': cnt,
-                    'earliest': min_d.isoformat(),
-                    'latest': max_d.isoformat()
+                    'earliest': self._minute(min_d).isoformat(),
+                    'latest': self._minute(max_d).isoformat()
                 }
 
         return {
@@ -1778,7 +1800,7 @@ class Aggregator:
         self.files_processed: int = 0
         self.total_resources: int = 0
         self.errors: ErrorLog = errors if errors is not None else ErrorLog()
-        self.relational = RelationalAnalyzer()
+        self.relational = RelationalAnalyzer(round_timestamps=config.round_timestamps)
         # known_ids (inside relational) is reused for dedup — no separate seen_resource_ids needed
         self.dedup_counts: Counter = Counter()  # per-type count of skipped duplicates
         self.structure = StructureStats(track_links=config.analyze_relations)
@@ -1789,6 +1811,8 @@ class Aggregator:
             hll_precision=self.config.hll_precision,
             hll_threshold=self.config.hll_threshold,
             top_n=self.config.top_values_limit,
+            top_min_count=self.config.top_min_count,
+            round_timestamps=self.config.round_timestamps,
             max_value_length=self.config.max_value_length
         )
 
@@ -2450,6 +2474,10 @@ def write_run_summary(
 
     _section("CONFIGURATION")
     lines.append(f"Top-N values:        {config.top_values_limit}")
+    if config.top_min_count > 1:
+        lines.append(f"Top-N min count:     {config.top_min_count}")
+    if config.round_timestamps:
+        lines.append("Timestamps:          rounded to the minute")
     lines.append(f"Relational analysis: {'enabled' if config.analyze_relations else 'disabled'}")
     lines.append(f"Skip types:          {', '.join(sorted(config.skip_types)) or '(none)'}")
     lines.append(f"Dedup types:         {', '.join(sorted(config.dedup_types)) or '(none)'}")
@@ -2708,6 +2736,10 @@ Examples:
     parser.add_argument('input_dir', type=Path, help='Directory containing FHIR files')
     parser.add_argument('output_dir', type=Path, help='Directory for output files')
     parser.add_argument('--top-n', type=int, default=20, help='Top values to track (default: 20)')
+    parser.add_argument('--round-timestamps', action='store_true',
+                        help='Round timestamps to the minute before counting (also earliest/latest in 06)')
+    parser.add_argument('--top-min-count', type=int, default=1,
+                        help='List a top value only if it occurs at least this often, e.g. 20 (default: 1 = all)')
     parser.add_argument('--hll-precision', type=int, default=14, help='HyperLogLog precision (default: 14)')
     parser.add_argument('--hll-threshold', type=int, default=10000, help='HLL switch threshold (default: 10000)')
     parser.add_argument('--no-inline-extensions', action='store_true', help='Don\'t inline extension URLs')
@@ -2736,6 +2768,8 @@ Examples:
         output_dir=args.output_dir,
         **extra,
         top_values_limit=args.top_n,
+        top_min_count=args.top_min_count,
+        round_timestamps=args.round_timestamps,
         hll_precision=args.hll_precision,
         hll_threshold=args.hll_threshold,
         inline_extensions=not args.no_inline_extensions,
