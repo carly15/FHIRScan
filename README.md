@@ -138,6 +138,11 @@ python profiler_server.py http://localhost:8080/fhir ./output --limit 100 --requ
 # Bearer token authentication
 python profiler_server.py https://myserver/fhir ./output --token <bearer_token>
 
+# OAuth2 client credentials (long runs): the token is renewed automatically before it expires
+export FHIRSCAN_AUTH_CLIENT_ID=<client_id>
+read -s FHIRSCAN_AUTH_CLIENT_SECRET && export FHIRSCAN_AUTH_CLIENT_SECRET
+python profiler_server.py https://myserver/fhir ./output --auth-token-url https://myauth/token
+
 # Basic Auth + self-signed certificate; credentials from the environment keep the password out of the shell history
 export FHIRSCAN_AUTH_USER=admin
 read -s FHIRSCAN_AUTH_PASSWORD && export FHIRSCAN_AUTH_PASSWORD
@@ -155,6 +160,9 @@ python profiler_server.py http://localhost:8080/fhir ./output --skip-types Binar
 | `--token TOKEN` | Bearer token for authentication; takes precedence over Basic Auth | env `FHIRSCAN_TOKEN` |
 | `--auth-user USER` | Username for Basic Auth | env `FHIRSCAN_AUTH_USER` |
 | `--auth-password PASS` | Password for Basic Auth | env `FHIRSCAN_AUTH_PASSWORD` |
+| `--auth-client-id ID` | OAuth2 client credentials: client id; needs `--auth-client-secret` and `--auth-token-url`, takes precedence over token and Basic Auth | env `FHIRSCAN_AUTH_CLIENT_ID` |
+| `--auth-client-secret SECRET` | OAuth2 client credentials: client secret | env `FHIRSCAN_AUTH_CLIENT_SECRET` |
+| `--auth-token-url URL` | OAuth2 token endpoint; the token is fetched at the start and renewed before it expires | env `FHIRSCAN_AUTH_TOKEN_URL` |
 | `--no-verify-ssl` | Disable SSL certificate verification (e.g. for self-signed certs) | off |
 | `--limit N` | Stop after N patients (for test runs) | all |
 | `--request-delay SEC` | Pause between patients per worker thread to avoid overloading the server | 0 |
@@ -189,7 +197,7 @@ python profiler_server.py https://fhir.example-diz.de/fhir ./output --workers 4 
 - **Check the load on your FHIR server.** Every worker is one more parallel `$everything` request. 4 workers are tested; more have not been tested. If other systems use the same server, consider starting the run at night or on the weekend.
 - **Install `orjson`** if the machine allows it (`pip install orjson`). It decodes JSON faster than the standard library, which can shorten the run if the profiler machine is the bottleneck. `00_run_summary.txt` shows which decoder was used.
 - **Check for a proxy.** If a proxy is set on the machine (`env | grep -i proxy`), `requests` also sends the requests to the FHIR server through it, which can slow down the run. If the FHIR server can be reached directly, exempt it: `export NO_PROXY=fhir.example-diz.de`.
-- **Pass credentials as environment variables** (`FHIRSCAN_AUTH_USER`, `FHIRSCAN_AUTH_PASSWORD` or `FHIRSCAN_TOKEN`), so the password does not end up in the shell history.
+- **Pass credentials as environment variables** (`FHIRSCAN_AUTH_USER`, `FHIRSCAN_AUTH_PASSWORD`, `FHIRSCAN_AUTH_CLIENT_SECRET` or `FHIRSCAN_TOKEN`), so the password does not end up in the shell history.
 
 **Test run: find the bottleneck**
 

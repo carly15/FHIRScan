@@ -52,6 +52,10 @@ Options
     --token TOKEN         Bearer token for authentication (or env FHIRSCAN_TOKEN)
     --auth-user USER      Username for Basic Auth (or env FHIRSCAN_AUTH_USER)
     --auth-password PASS  Password for Basic Auth (or env FHIRSCAN_AUTH_PASSWORD)
+    --auth-client-id ID         OAuth2 client credentials: client id (or env FHIRSCAN_AUTH_CLIENT_ID)
+    --auth-client-secret SECRET OAuth2 client credentials: client secret (or env FHIRSCAN_AUTH_CLIENT_SECRET)
+    --auth-token-url URL        OAuth2 token endpoint (or env FHIRSCAN_AUTH_TOKEN_URL);
+                                the token is renewed automatically before it expires
     --no-verify-ssl       Disable SSL certificate verification (self-signed certs)
     --limit N             Stop after N patients (test runs)
     --request-delay SEC   Pause between patients in seconds (server throttling)
@@ -481,6 +485,9 @@ class ProfilerConfig:
     auth_token: Optional[str] = None     # Bearer token; None for unauthenticated local servers
     auth_user: Optional[str] = None      # Username for Basic Auth
     auth_password: Optional[str] = None  # Password for Basic Auth
+    auth_client_id: Optional[str] = None      # OAuth2 client credentials; token is renewed automatically
+    auth_client_secret: Optional[str] = None
+    auth_token_url: Optional[str] = None      # token endpoint, e.g. https://host/realms/x/protocol/openid-connect/token
     verify_ssl: bool = True              # Set False for self-signed certificates
     page_size: int = 5000              # resources per page for Patient and $everything queries
     request_timeout: int = 120         # seconds to wait for one page; larger pages need longer
@@ -1633,17 +1640,62 @@ class RelationalAnalyzer:
 # SERVER CONNECTION
 # =============================================================================
 
+class ClientCredentialsAuth(requests.auth.AuthBase):
+    """OAuth2 client credentials: fetches a Bearer token and renews it shortly before it expires.
+
+    One instance is shared by all worker sessions, so long runs outlive the token lifetime.
+    """
+
+    def __init__(self, token_url: str, client_id: str, client_secret: str, verify_ssl: bool = True):
+        self.token_url = token_url
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.verify_ssl = verify_ssl
+        self._token: Optional[str] = None
+        self._expires_at = 0.0
+        self._lock = threading.Lock()
+
+    def _get_token(self) -> str:
+        with self._lock:
+            if self._token is None or time.time() >= self._expires_at:
+                # HTTP Basic is the form every OAuth2 server must accept; some only take the body form
+                resp = requests.post(self.token_url, data={'grant_type': 'client_credentials'},
+                                     auth=(self.client_id, self.client_secret),
+                                     timeout=30, verify=self.verify_ssl)
+                if resp.status_code in (400, 401):
+                    resp = requests.post(self.token_url,
+                                         data={'grant_type': 'client_credentials',
+                                               'client_id': self.client_id,
+                                               'client_secret': self.client_secret},
+                                         timeout=30, verify=self.verify_ssl)
+                if resp.status_code != 200:
+                    raise RuntimeError(f"token request failed: HTTP {resp.status_code} {resp.text[:200]}")
+                data = resp.json()
+                self._token = data['access_token']
+                # renew 60 s early, but never more than half the lifetime early
+                lifetime = float(data.get('expires_in', 300))
+                self._expires_at = time.time() + lifetime - min(60.0, lifetime / 2)
+            return self._token
+
+    def __call__(self, request):
+        request.headers['Authorization'] = f'Bearer {self._get_token()}'
+        return request
+
+
 def make_session(
         auth_token: Optional[str] = None,
         auth_user: Optional[str] = None,
         auth_password: Optional[str] = None,
         verify_ssl: bool = True,
+        client_auth: Optional[ClientCredentialsAuth] = None,
 ) -> requests.Session:
     """Create an HTTP session with FHIR JSON headers and optional auth."""
     session = requests.Session()
     session.headers['Accept'] = 'application/fhir+json'
     session.headers['Content-Type'] = 'application/fhir+json'
-    if auth_token:
+    if client_auth:
+        session.auth = client_auth
+    elif auth_token:
         session.headers['Authorization'] = f'Bearer {auth_token}'
     elif auth_user and auth_password:     # never both: session.auth would replace the Bearer header
         session.auth = (auth_user, auth_password)
@@ -1796,6 +1848,7 @@ def _fetch_patient_bundle(
         auth_token: Optional[str],
         auth_user: Optional[str],
         auth_password: Optional[str],
+        client_auth: Optional[ClientCredentialsAuth],
         verify_ssl: bool,
         base_url: str,
         patient_id: str,
@@ -1810,7 +1863,7 @@ def _fetch_patient_bundle(
     creating a new connection pool for every patient while keeping threads independent.
     """
     if not hasattr(_thread_local, 'session'):
-        _thread_local.session = make_session(auth_token, auth_user, auth_password, verify_ssl)
+        _thread_local.session = make_session(auth_token, auth_user, auth_password, verify_ssl, client_auth)
     resources = fetch_patient_resources(
         _thread_local.session, base_url, patient_id, page_size, max_retries, timeout
     )
@@ -2691,7 +2744,12 @@ def run_profiler(config: ProfilerConfig) -> dict:
         print("=" * 70)
 
     # Verify server is reachable before doing anything else
-    session = make_session(config.auth_token, config.auth_user, config.auth_password, config.verify_ssl)
+    client_auth = None
+    if config.auth_client_id and config.auth_client_secret and config.auth_token_url:
+        client_auth = ClientCredentialsAuth(config.auth_token_url, config.auth_client_id,
+                                            config.auth_client_secret, config.verify_ssl)
+    session = make_session(config.auth_token, config.auth_user, config.auth_password,
+                           config.verify_ssl, client_auth)
     if not check_server(session, config.server_base_url, verbose):
         return {'error': 'Server unreachable'}
 
@@ -2794,7 +2852,7 @@ def run_profiler(config: ProfilerConfig) -> dict:
                         return False
                     f = executor.submit(
                         _fetch_patient_bundle,
-                        config.auth_token, config.auth_user, config.auth_password,
+                        config.auth_token, config.auth_user, config.auth_password, client_auth,
                         config.verify_ssl, config.server_base_url, pid,
                         config.page_size, config.max_retries, config.request_delay,
                         config.request_timeout,
@@ -2959,6 +3017,12 @@ Examples:
                         help='Username for Basic Auth (default: env FHIRSCAN_AUTH_USER)')
     parser.add_argument('--auth-password', type=str, default=os.environ.get('FHIRSCAN_AUTH_PASSWORD'),
                         help='Password for Basic Auth (default: env FHIRSCAN_AUTH_PASSWORD)')
+    parser.add_argument('--auth-client-id', type=str, default=os.environ.get('FHIRSCAN_AUTH_CLIENT_ID'),
+                        help='OAuth2 client credentials: client id (default: env FHIRSCAN_AUTH_CLIENT_ID)')
+    parser.add_argument('--auth-client-secret', type=str, default=os.environ.get('FHIRSCAN_AUTH_CLIENT_SECRET'),
+                        help='OAuth2 client credentials: client secret (default: env FHIRSCAN_AUTH_CLIENT_SECRET)')
+    parser.add_argument('--auth-token-url', type=str, default=os.environ.get('FHIRSCAN_AUTH_TOKEN_URL'),
+                        help='OAuth2 token endpoint; the token is renewed automatically (default: env FHIRSCAN_AUTH_TOKEN_URL)')
     parser.add_argument('--no-verify-ssl', action='store_true', help='Disable SSL certificate verification (e.g. for self-signed certs)')
     parser.add_argument('--limit', type=int, default=None, help='Stop after N patients (for test runs)')
     parser.add_argument('--request-delay', type=float, default=0.0, help='Seconds to wait between patients (default: 0)')
@@ -2996,6 +3060,9 @@ Examples:
     parser.add_argument('--quiet', '-q', action='store_true', help='Suppress output')
 
     args = parser.parse_args()
+    client_args = (args.auth_client_id, args.auth_client_secret, args.auth_token_url)
+    if any(client_args) and not all(client_args):
+        parser.error('--auth-client-id, --auth-client-secret and --auth-token-url must be given together')
 
     def _parse_types(s: str) -> Set[str]:
         return {t.strip() for t in s.split(',') if t.strip()}
@@ -3006,6 +3073,9 @@ Examples:
         auth_token=args.token,
         auth_user=args.auth_user,
         auth_password=args.auth_password,
+        auth_client_id=args.auth_client_id,
+        auth_client_secret=args.auth_client_secret,
+        auth_token_url=args.auth_token_url,
         verify_ssl=not args.no_verify_ssl,
         patient_limit=args.limit,
         request_delay=args.request_delay,
